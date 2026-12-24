@@ -20,13 +20,13 @@ test("custom $fa tightens tessellation (more triangles)", async ({ page }) => {
   // work, isn't the bottleneck.
   test.slow();
   await gotoApp(page);
-  // waitForRerender guarantees the edit replaced the default render; the poll
-  // then rides out intermediate renders (an incomplete, error-y "sphere(2" lands
-  // first on a slow runner) until a valid sphere count settles.
+  // Half-typed code fails to render and leaves the default model's count on show,
+  // so wait for a count that is not that one.
+  const first = await triangles(page);
   await waitForRerender(page, () => setEditor(page, "sphere(20);\n"));
   await expect
     .poll(() => triangles(page), { timeout: 30_000 })
-    .toBeGreaterThan(0);
+    .not.toBe(first);
   const before = await triangles(page);
 
   await page.getByRole("button", { name: "Display" }).click();

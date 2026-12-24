@@ -160,6 +160,9 @@ struct CachedNode {
 /// elimination).
 pub struct GeomCache {
     nodes: HashMap<u64, CachedNode>,
+    /// Finished booleans of the structured render, kept for this process only:
+    /// an exported cache carries `nodes`.
+    relations: HashMap<u64, structured::CachedRelation>,
     /// Current export epoch (starts at 1; see `cache_io`).
     epoch: u64,
     /// Access counter behind `CachedNode::last_used`.
@@ -182,6 +185,7 @@ impl GeomCache {
     /// Drop all cached meshes.
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.relations.clear();
         self.bytes = 0;
     }
 }

@@ -79,6 +79,11 @@ export interface ExportGlbOptions extends RenderOptions {
 export interface RenderToGlbOptions extends RenderOptions {
   /** Add native owner-local feature lines. */
   includeEdges?: boolean;
+  /** Measure the model as one fused solid. Defaults to true. Fusing every part
+   *  is often most of a render and changes nothing on screen, so a viewer that
+   *  shows no measurements should pass false: `volume` and `area` are then NaN,
+   *  and `triangleCount` and `vertexCount` count the separate parts in the GLB. */
+  measure?: boolean;
 }
 
 export interface ExportShape3DOutput {
@@ -215,6 +220,7 @@ export interface RawEngine {
     binData: string[],
     fontBlobs: string[],
     includeEdges: boolean,
+    measure: boolean,
   ): RawExportResult;
   parameters(source: string): string;
   version(): string;
@@ -401,6 +407,7 @@ export function makeApi(engine: RawEngine, ensureReady: () => Promise<void>) {
       binData,
       fontBlobs,
       opts.includeEdges ?? false,
+      opts.measure ?? true,
     );
     return consumeExportResult(result);
   }

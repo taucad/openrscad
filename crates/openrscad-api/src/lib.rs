@@ -178,6 +178,9 @@ pub struct ExportOptions {
     pub coordinate_system: String,
     /// Preview semantics (the interactive `renderToGlb` path) rather than export.
     pub preview: bool,
+    /// Measure the model as one fused solid (GLB and 3MF). Off, `volume` and
+    /// `area` are NaN and the counts are those of the separate parts.
+    pub measure: bool,
 }
 
 impl Default for ExportOptions {
@@ -188,6 +191,7 @@ impl Default for ExportOptions {
             source_unit_to_meters: 0.001,
             coordinate_system: "y-up".to_string(),
             preview: false,
+            measure: true,
         }
     }
 }
@@ -277,10 +281,11 @@ struct StructuredCacheKey {
     binary_files: Vec<(String, Vec<u8>)>,
     font_files: Vec<Vec<u8>>,
     preview: bool,
+    measure: bool,
 }
 
 impl StructuredCacheKey {
-    fn new(request: &Request, preview: bool) -> Self {
+    fn new(request: &Request, preview: bool, measure: bool) -> Self {
         let sorted = |mut entries: Vec<(String, Vec<u8>)>| {
             entries.sort();
             entries
@@ -298,6 +303,7 @@ impl StructuredCacheKey {
             binary_files: sorted(request.binary_files.clone()),
             font_files,
             preview,
+            measure,
         }
     }
 }
@@ -412,7 +418,7 @@ pub fn artifact_3d(request: &Request, options: &ExportOptions) -> Artifact3d {
             );
         }
     };
-    let structured_key = StructuredCacheKey::new(request, preview);
+    let structured_key = StructuredCacheKey::new(request, preview, options.measure);
     register_font_files(&request.font_files);
     #[cfg(feature = "benchmark-profile")]
     let parse_started = Instant::now();
@@ -510,7 +516,11 @@ pub fn artifact_3d(request: &Request, options: &ExportOptions) -> Artifact3d {
                         let mut cache = cache.borrow_mut();
                         cache.trim_to(CACHE_CAP, CACHE_BYTE_CAP);
                         openrscad_geom::render_structured_cached_diag(
-                            &eval.node, &kernel, &mut cache, preview,
+                            &eval.node,
+                            &kernel,
+                            &mut cache,
+                            preview,
+                            options.measure,
                         )
                     })?;
                     STRUCTURED_RENDER_COUNT.with(|count| count.set(count.get() + 1));
@@ -902,7 +912,11 @@ mod tests {
             font_files: a.font_files.iter().rev().cloned().collect(),
             source: a.source.clone(),
         };
-        assert!(StructuredCacheKey::new(&a, false) == StructuredCacheKey::new(&b, false));
-        assert!(StructuredCacheKey::new(&a, false) != StructuredCacheKey::new(&a, true));
+        assert!(
+            StructuredCacheKey::new(&a, false, true) == StructuredCacheKey::new(&b, false, true)
+        );
+        assert!(
+            StructuredCacheKey::new(&a, false, true) != StructuredCacheKey::new(&a, true, true)
+        );
     }
 }

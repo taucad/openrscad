@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 
+use crate::structured::CachedRelation;
 use crate::{CachedNode, GeomCache, Mesh};
 
 const MAGIC: &[u8; 4] = b"ORSC";
@@ -361,22 +362,37 @@ impl GeomCache {
     /// wholesale reset hosts used to do at the entry cap, which would have
     /// dropped a freshly imported cache on the very next render.
     pub fn trim_to(&mut self, max_entries: usize, max_bytes: usize) {
-        if self.nodes.len() <= max_entries && self.bytes <= max_bytes {
+        let within = |cache: &Self| {
+            cache.nodes.len() + cache.relations.len() <= max_entries && cache.bytes <= max_bytes
+        };
+        if within(self) {
             return;
         }
-        let mut order: Vec<(u64, u64)> = self
-            .nodes
+        // Access stamps are unique across both maps.
+        let nodes = self.nodes.iter().map(|(key, node)| (node.last_used, *key));
+        let relations = self
+            .relations
             .iter()
-            .map(|(key, node)| (node.last_used, *key))
-            .collect();
+            .map(|(key, relation)| (relation.last_used, *key));
+        let mut order: Vec<(u64, u64)> = nodes.chain(relations).collect();
         order.sort_unstable();
         for (_, key) in order {
-            if self.nodes.len() <= max_entries && self.bytes <= max_bytes {
+            if within(self) {
                 break;
             }
             if let Some(node) = self.nodes.remove(&key) {
                 self.bytes -= mesh_bytes(&node.mesh);
             }
+            if let Some(relation) = self.relations.remove(&key) {
+                self.bytes -= relation.bytes();
+            }
+        }
+    }
+
+    pub(crate) fn insert_relation(&mut self, key: u64, relation: CachedRelation) {
+        self.bytes += relation.bytes();
+        if let Some(replaced) = self.relations.insert(key, relation) {
+            self.bytes -= replaced.bytes();
         }
     }
 
@@ -390,6 +406,7 @@ impl Default for GeomCache {
     fn default() -> Self {
         GeomCache {
             nodes: HashMap::new(),
+            relations: HashMap::new(),
             // Starts at 1 so imported entries (epoch 0) are excluded from every
             // incremental export and included only in a full (`since 0`) dump.
             epoch: 1,

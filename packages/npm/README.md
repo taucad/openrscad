@@ -92,7 +92,9 @@ feature lines rather than analytic/BRep curves.
 
 Use `renderToGlb(source, { includeEdges })` for interactive preview semantics
 (`$preview=true`, including factual highlight/background display modes). File
-exports always evaluate with `$preview=false`.
+exports always evaluate with `$preview=false`. Pass `measure: false` when the
+volume and area are not shown: the parts are then never fused, which is often
+most of the time a slider change takes.
 
 ### Customizer params and include/use files
 
@@ -178,7 +180,7 @@ All render/export options accept customizer `params`, text `files`, binary
 `binaryFiles`, and `fontFiles`. GLB export additionally accepts `includeEdges`,
 `sourceUnitToMeters`, and `coordinateSystem` (`"y-up"` by default). Other 3D
 formats expose only the common request options. `renderToGlb` accepts
-`includeEdges` and owns fixed viewer units/coordinates.
+`includeEdges` and `measure` and owns fixed viewer units/coordinates.
 
 `RenderOutput` includes `ok`, `error`, `positions`/`normals` (Float32Array
 triangle soup, 9 f32 per triangle, flat per-face normals — parallel arrays you

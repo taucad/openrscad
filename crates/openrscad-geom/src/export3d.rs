@@ -64,7 +64,6 @@ pub fn export_3d(
     format: ExportFormat3D,
     options: &Export3DOptions,
 ) -> Result<Export3DArtifact, GeomError> {
-    let mesh = &structured.aggregate;
     let (bytes, warnings) = match format {
         ExportFormat3D::Glb => serialize_glb_with_diagnostics(structured, options)?,
         ExportFormat3D::ThreeMf => (serialize_3mf(structured, options)?, Vec::new()),
@@ -74,12 +73,16 @@ pub fn export_3d(
             ));
         }
     };
+    // Without a fused model there is no volume or area to report, and the counts
+    // are those of the parts in the file.
+    let measured = structured.aggregate.as_ref();
+    let counted = measured.unwrap_or(&structured.exact.mesh);
     Ok(Export3DArtifact {
         bytes,
-        triangle_count: mesh.tris.len(),
-        vertex_count: mesh.verts.len(),
-        volume: mesh.volume(),
-        surface_area: mesh.surface_area(),
+        triangle_count: counted.tris.len(),
+        vertex_count: counted.verts.len(),
+        volume: measured.map_or(f64::NAN, Mesh::volume),
+        surface_area: measured.map_or(f64::NAN, Mesh::surface_area),
         warnings,
     })
 }
@@ -270,9 +273,10 @@ fn compile_glb<'a>(structured: &'a StructuredMesh) -> CompiledGlb<'a> {
 
     let mut builders: Vec<ComponentBuilder> = Vec::new();
     let mut by_path: BTreeMap<Vec<SemanticFrameKey>, usize> = BTreeMap::new();
-    let mut triangle_owner: Vec<Option<usize>> = vec![None; source.exact.surface_ids.len()];
+    let mut surface_owner: Vec<Option<usize>> = vec![None; source.attributions.len()];
 
-    for (triangle, surface_id) in source.exact.surface_ids.iter().enumerate() {
+    let triangles: Vec<u32> = (0..source.exact.surface_ids.len() as u32).collect();
+    for surface_id in super::structured::surfaces_of(source.exact, &triangles) {
         let surface = &source.attributions[surface_id.0 as usize];
         let path = super::structured::authored_path(&surface.provenance);
         if path.is_empty() {
@@ -307,14 +311,18 @@ fn compile_glb<'a>(structured: &'a StructuredMesh) -> CompiledGlb<'a> {
         }
 
         let owner = parent.expect("non-empty semantic path has an owner");
-        triangle_owner[triangle] = Some(owner);
-        builders[owner].triangles.push(triangle as u32);
+        surface_owner[surface_id.0 as usize] = Some(owner);
         if surface.status == AttributionStatus::Ambiguous {
             builders[owner].attribution = AttributionStatus::Ambiguous;
         }
         builders[owner]
             .contributors
             .extend(surface.contributors.iter().cloned());
+    }
+    for (triangle, surface_id) in source.exact.surface_ids.iter().enumerate() {
+        if let Some(owner) = surface_owner[surface_id.0 as usize] {
+            builders[owner].triangles.push(triangle as u32);
+        }
     }
 
     let builder_keys: Vec<_> = builders.iter().map(|builder| builder.key.clone()).collect();
@@ -389,9 +397,9 @@ fn compile_glb<'a>(structured: &'a StructuredMesh) -> CompiledGlb<'a> {
         let mut groups: BTreeMap<(bool, Option<usize>, MaterialKey), Vec<u32>> = BTreeMap::new();
         let mut unowned = Vec::new();
         for triangle in &component.triangles {
-            let surface =
-                &source.attributions[source.exact.surface_ids[*triangle as usize].0 as usize];
-            let owner = triangle_owner[*triangle as usize].map(|old| old_to_new[&old]);
+            let surface_id = source.exact.surface_ids[*triangle as usize].0 as usize;
+            let surface = &source.attributions[surface_id];
+            let owner = surface_owner[surface_id].map(|old| old_to_new[&old]);
             if owner.is_none() {
                 unowned.push(*triangle);
             }
@@ -536,18 +544,24 @@ fn canonical_triangles(mesh: &Mesh, selection: &MeshSelection) -> Vec<(u32, [u32
                 }
             });
             triangle.rotate_left(first);
-            (*triangle_id, triangle)
+            // Most triangles part at their first corner, so its key is kept at
+            // hand and the others are read only on a tie.
+            (points[first], *triangle_id, triangle)
         })
         .collect();
-    triangles.sort_by_key(|(triangle_id, triangle)| {
-        (
-            triangle.map(|vertex| {
-                mesh.verts[vertex as usize].map(|value| canonical_zero(value).to_bits())
-            }),
-            *triangle_id,
-        )
+    let key =
+        |vertex: u32| mesh.verts[vertex as usize].map(|value| canonical_zero(value).to_bits());
+    triangles.sort_unstable_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| key(left.2[1]).cmp(&key(right.2[1])))
+            .then_with(|| key(left.2[2]).cmp(&key(right.2[2])))
+            .then_with(|| left.1.cmp(&right.1))
     });
     triangles
+        .into_iter()
+        .map(|(_, triangle_id, triangle)| (triangle_id, triangle))
+        .collect()
 }
 
 fn rgba_hex(rgba: [u8; 4]) -> String {
@@ -1100,6 +1114,9 @@ pub(crate) fn serialize_glb_with_diagnostics(
     // Closed solids: nodes components..components + solids, one mesh each.
     let mut edge_nodes = Vec::new();
     let mut manifold_used = false;
+    // The first corner of each exact vertex. Solids share no vertex, so one
+    // table serves them all.
+    let mut canonical = vec![u32::MAX; structured.exact.mesh.verts.len()];
     for solid in &compiled.solids {
         let mesh = &solid.source.exact.mesh;
         let mut positions = Vec::new();
@@ -1183,12 +1200,12 @@ pub(crate) fn serialize_glb_with_diagnostics(
                 // the first corner that names the same exact vertex. Merged
                 // corners come from one exact vertex and so carry identical
                 // positions, as `EXT_mesh_manifold` requires.
-                let mut canonical: HashMap<u32, u32> = HashMap::new();
                 let mut merge_indices = Vec::new();
                 let mut merge_values = Vec::new();
                 for (corner, vertex) in corner_vertices.iter().enumerate() {
                     let corner = corner as u32;
-                    let first = *canonical.entry(*vertex).or_insert(corner);
+                    let first = canonical[*vertex as usize].min(corner);
+                    canonical[*vertex as usize] = first;
                     if first != corner {
                         merge_indices.push(corner);
                         merge_values.push(first);
@@ -1247,12 +1264,11 @@ pub(crate) fn serialize_glb_with_diagnostics(
         if solid.owners.is_empty() {
             // No module owns any face, so no module node carries its
             // provenance: the solid node keeps it, as fallback parts did.
-            let mut contributors: Vec<_> = solid
-                .component
-                .triangles
-                .iter()
-                .flat_map(|triangle| {
-                    let surface_id = solid.source.exact.surface_ids[*triangle as usize];
+            let surfaces =
+                super::structured::surfaces_of(solid.source.exact, &solid.component.triangles);
+            let mut contributors: Vec<_> = surfaces
+                .into_iter()
+                .flat_map(|surface_id| {
                     solid.source.attributions[surface_id.0 as usize]
                         .contributors
                         .iter()
@@ -1439,7 +1455,7 @@ fn validate_closed_component(
     mesh: &Mesh,
     selection: &MeshSelection,
 ) -> Result<(), GeomError> {
-    let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
+    let mut edges = Vec::with_capacity(selection.triangles.len() * 3);
     for triangle_id in &selection.triangles {
         let triangle = mesh.tris[*triangle_id as usize];
         if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[2] == triangle[0] {
@@ -1452,20 +1468,25 @@ fn validate_closed_component(
             [triangle[1], triangle[2]],
             [triangle[2], triangle[0]],
         ] {
-            let key = if from < to { (from, to) } else { (to, from) };
-            let edge = edges.entry(key).or_default();
-            edge.0 += 1;
-            edge.1 += if from < to { 1 } else { -1 };
+            edges.push(if from < to {
+                (from, to, 1)
+            } else {
+                (to, from, -1)
+            });
         }
     }
-    if let Some((edge, incidence)) = edges
-        .into_iter()
-        .find(|(_, (count, orientation))| *count != 2 || *orientation != 0)
-    {
-        return Err(GeomError::NonManifold(format!(
-            "{subject} edge {}-{} has {} incident triangles and orientation balance {}",
-            edge.0, edge.1, incidence.0, incidence.1
-        )));
+    edges.sort_unstable();
+    for edge in edges.chunk_by(|left, right| (left.0, left.1) == (right.0, right.1)) {
+        let orientation: i32 = edge.iter().map(|(_, _, sign)| sign).sum();
+        if edge.len() != 2 || orientation != 0 {
+            return Err(GeomError::NonManifold(format!(
+                "{subject} edge {}-{} has {} incident triangles and orientation balance {}",
+                edge[0].0,
+                edge[0].1,
+                edge.len(),
+                orientation
+            )));
+        }
     }
     Ok(())
 }
@@ -1474,27 +1495,25 @@ fn validate_closed_component(
 /// so that a vertex two otherwise separate sheets merely touch (a pinch) is
 /// not declared manifold. Assumes [`validate_closed_component`] passed.
 fn validate_vertex_links(mesh: &Mesh, selection: &MeshSelection) -> Result<(), GeomError> {
-    let mut links: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut links = Vec::with_capacity(selection.triangles.len() * 3);
     for triangle_id in &selection.triangles {
         let [a, b, c] = mesh.tris[*triangle_id as usize];
-        links.entry(a).or_default().push((b, c));
-        links.entry(b).or_default().push((c, a));
-        links.entry(c).or_default().push((a, b));
+        links.extend([(a, b, c), (b, c, a), (c, a, b)]);
     }
-    for (vertex, link) in links {
-        let mut slots: BTreeMap<u32, usize> = BTreeMap::new();
-        for (left, right) in &link {
-            let next = slots.len();
-            slots.entry(*left).or_insert(next);
-            let next = slots.len();
-            slots.entry(*right).or_insert(next);
+    links.sort_unstable();
+    for link in links.chunk_by(|left, right| left.0 == right.0) {
+        // On a closed surface each neighbour starts one step of a fan and ends
+        // one, so walking from any of them comes back after the whole fan.
+        let (vertex, start, mut at) = link[0];
+        let mut steps = 1;
+        while at != start && steps < link.len() {
+            let Ok(next) = link.binary_search_by_key(&at, |(_, left, _)| *left) else {
+                break;
+            };
+            at = link[next].2;
+            steps += 1;
         }
-        let mut union = super::structured::UnionFind::new(slots.len());
-        for (left, right) in &link {
-            union.union(slots[left], slots[right]);
-        }
-        let root = union.find(0);
-        if (1..slots.len()).any(|slot| union.find(slot) != root) {
+        if steps != link.len() || at != start {
             return Err(GeomError::NonManifold(format!(
                 "GLB solid vertex {vertex} joins separate triangle fans"
             )));
@@ -1507,11 +1526,10 @@ fn solid_semantic_paths(
     structured: &StructuredMesh,
     selection: &MeshSelection,
 ) -> Vec<Vec<ProvenanceFrame>> {
-    let mut paths: Vec<_> = selection
-        .triangles
-        .iter()
-        .flat_map(|triangle| {
-            let surface_id = structured.exact.surface_ids[*triangle as usize];
+    let surfaces = super::structured::surfaces_of(&structured.exact, &selection.triangles);
+    let mut paths: Vec<_> = surfaces
+        .into_iter()
+        .flat_map(|surface_id| {
             let surface = &structured.attributions[surface_id.0 as usize];
             if surface.contributors.is_empty() {
                 vec![super::structured::authored_path(&surface.provenance)]
@@ -1834,10 +1852,9 @@ mod tests {
             },
             provenance: Vec::new(),
             attribution: AttributionStatus::Exact,
-            geometry_hash: 0,
         };
         StructuredMesh {
-            aggregate: scene.mesh.clone(),
+            aggregate: Some(scene.mesh.clone()),
             exact: scene,
             include_display_modes: false,
             solid_components: vec![selection],
@@ -1960,7 +1977,7 @@ mod tests {
         assert_eq!(node_surface_triangle_count(&document, 1), 0);
         assert_eq!(node_surface_triangle_count(&document, 2), 12);
         assert_eq!(node_surface_triangle_count(&document, 3), 12);
-        assert!((structured.aggregate.volume() - 12.0).abs() < 1e-6);
+        assert!((structured.aggregate.as_ref().unwrap().volume() - 12.0).abs() < 1e-6);
 
         let model_xml =
             threemf_document(&serialize_3mf(&structured, &Export3DOptions::default()).unwrap());
@@ -2014,6 +2031,7 @@ mod tests {
             &node,
             &RustManifoldKernel::new(),
             &mut GeomCache::new(),
+            true,
             true,
         )
         .unwrap();
@@ -3382,7 +3400,6 @@ mod tests {
                 bounds: Default::default(),
                 provenance: Vec::new(),
                 attribution: AttributionStatus::Exact,
-                geometry_hash: 0,
             };
             validate_closed_component("manifold stream", &manifold_mesh, &everything).unwrap();
             validate_vertex_links(&manifold_mesh, &everything).unwrap();

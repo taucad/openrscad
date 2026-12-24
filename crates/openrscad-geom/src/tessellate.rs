@@ -47,7 +47,9 @@ fn circle_point(r: f64, i: u32, n: u32) -> [f64; 2] {
 /// profile given in the other direction, and OpenSCAD's booleans treat both alike.
 pub fn polyhedron(points: &[[f64; 3]], faces: &[Vec<u32>]) -> Mesh {
     let mut mesh = surface(points, faces);
-    if mesh.signed_volume() < 0.0 && unpaired_sides(&mesh) == 0 {
+    // Judged once equal corners are one, so that a surface too small to have a side left is not
+    // taken for a closed one.
+    if mesh.welded(1e-7).signed_volume() < 0.0 && unpaired_sides(&mesh) == 0 {
         mesh.flip_winding();
     }
     mesh
@@ -903,6 +905,12 @@ mod tests {
         let mesh = polyhedron(&points, &faces);
         assert_eq!(unpaired_sides(&mesh), 0);
         assert!((mesh.signed_volume() - 96.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn polyhedron_does_not_turn_a_triangle_too_thin_to_weld() {
+        let points = [[0.0, 0.0, 1.0], [1e-8, 0.0, 1.0], [0.0, 1.0, 1.0]];
+        assert_eq!(polyhedron(&points, &[vec![0, 1, 2]]).tris, vec![[0, 2, 1]]);
     }
 
     #[test]

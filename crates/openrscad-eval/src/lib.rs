@@ -719,9 +719,23 @@ impl Interp<'_> {
     }
 
     fn eval_operand(&mut self, stmt: &Stmt) -> EResult<Vec<Node>> {
-        let (nodes, takes_place) = match stmt {
-            // Bare braces are transparent.
-            Stmt::Block(stmts) => return self.eval_operands(stmts),
+        // Bare braces are transparent.
+        if let Stmt::Block(stmts) = stmt {
+            return self.eval_operands(stmts);
+        }
+        let (nodes, takes_place) = self.eval_place(stmt)?;
+        let node = Node::group(nodes);
+        Ok(match (takes_place, node) {
+            (false, Node::Empty) => Vec::new(),
+            // A `%` further down hides what it is on, not the place.
+            (true, node) if is_background(&node) => vec![Node::Group(vec![node])],
+            (_, node) => vec![node],
+        })
+    }
+
+    /// What a statement makes, and whether it is an operand even when that is nothing.
+    fn eval_place(&mut self, stmt: &Stmt) -> EResult<(Vec<Node>, bool)> {
+        Ok(match stmt {
             Stmt::If { cond, then, els } => {
                 let holds = self.eval_expr(cond)?.truthy();
                 (
@@ -735,12 +749,6 @@ impl Interp<'_> {
                 let nodes = self.eval_geom(stmt)?;
                 (nodes, self.takes_place)
             }
-        };
-        let node = Node::group(nodes);
-        Ok(if matches!(node, Node::Empty) && !takes_place {
-            Vec::new()
-        } else {
-            vec![node]
         })
     }
 
@@ -1388,7 +1396,8 @@ impl Interp<'_> {
 
     /// `children()` / `children(i)` / `children([indices|range])`. Children are
     /// evaluated in the caller's lexical scope (where they were written). Also
-    /// says whether there are any such children.
+    /// says whether the call is an operand even when it makes nothing: one child
+    /// is what it is by itself, and any other selection always is.
     fn b_children(&mut self, args: &[Arg]) -> EResult<(Node, bool)> {
         // Pop our own frame while evaluating the children: a `children()` call
         // *inside* those children must resolve to the grandparent's children
@@ -1412,23 +1421,31 @@ impl Interp<'_> {
     ) -> EResult<(Node, bool)> {
         let kids = kids.to_vec();
         // The index selector is evaluated in the module's scope.
+        let place = |n: f64| (n >= 0.0).then_some(n as usize);
+        let mut single = false;
         let idxs: Option<Vec<usize>> = if args.is_empty() {
             None
         } else {
             let sel = self.first_positional(args)?;
             Some(match sel {
-                Value::Number(n) => vec![n as usize],
+                Value::Number(n) => {
+                    single = true;
+                    place(n).into_iter().collect()
+                }
                 Value::Vector(ref v) => v
                     .iter()
                     .filter_map(Value::as_number)
-                    .map(|n| n as usize)
+                    .filter_map(place)
                     .collect(),
                 Value::Range { .. } => iter_values(&sel)?
                     .iter()
                     .filter_map(Value::as_number)
-                    .map(|n| n as usize)
+                    .filter_map(place)
                     .collect(),
-                _ => Vec::new(),
+                _ => {
+                    single = true;
+                    Vec::new()
+                }
             })
         };
         // Evaluate the child geometry in the caller's lexical environment, with
@@ -1449,14 +1466,15 @@ impl Interp<'_> {
                     let mut slots = Vec::new();
                     collect_child_slots(&kids, &mut slots);
                     let mut out = Vec::new();
-                    let mut any = false;
+                    let mut takes_place = !single;
                     for i in idxs {
                         if let Some(stmt) = slots.get(i) {
-                            any = true;
-                            out.extend(self.eval_geom(&stmt.node)?);
+                            let (nodes, alone) = self.eval_place(&stmt.node)?;
+                            takes_place |= alone;
+                            out.extend(nodes);
                         }
                     }
-                    Ok((Node::group(out), any))
+                    Ok((Node::group(out), takes_place))
                 }
             }
         })();
@@ -4689,6 +4707,30 @@ mod tests {
             let source = format!("module nothing() {{}} intersection() {{ {operands} }}");
             assert_eq!(made(&source), expected, "{source}");
         }
+        // One child is the operand it is by itself. Any other selection is always one.
+        for (selection, child, expected) in [
+            ("0", "*sphere(1);", vec![1]),
+            ("0", "if (false) sphere(1);", vec![1]),
+            ("0", "nothing();", vec![0, 1]),
+            ("0", "for (i = []) sphere(1);", vec![0, 1]),
+            ("5", "sphere(1);", vec![1]),
+            ("-1", "sphere(1);", vec![1]),
+            ("undef", "sphere(1);", vec![1]),
+            ("[0]", "*sphere(1);", vec![0, 1]),
+            ("[]", "sphere(1);", vec![0, 1]),
+            ("", "*sphere(1);", vec![0, 1]),
+        ] {
+            let source = format!(
+                "module nothing() {{}} module cut() {{ intersection() {{ \
+                 children({selection}); cube(1); }} }} cut() {{ {child} }}"
+            );
+            assert_eq!(made(&source), expected, "{source}");
+        }
+        // A `%` child is no operand, but what holds one is.
+        assert_eq!(
+            made("intersection() { if (true) %sphere(1); cube(1); }"),
+            vec![1, 1]
+        );
         let holes = "difference() { cube(9); for (i = [0:2]) cube(i + 1); }";
         assert_eq!(made(holes), vec![1, 1, 1, 1]);
         assert_eq!(

@@ -69,10 +69,9 @@ at runtime or be justified as permanent.
   `.csg` operation tree.
 
 - **BOSL2 function-suite coverage is partial and gated.** `xtask bosl2` passes
-  503/513 pinned blocks across 15 files. The expected failures are
+  504/513 pinned blocks across 15 files. The expected failures are
   `test_gaussian_rands`, `test_format`, `test_format_float`, `test_str_strip`,
-  `test_hstack`, `test_typeof`, two `test_segs` blocks, `test_f_acos`, and
-  `test_struct_val`. This is broad library evidence, not the complete BOSL2
+  `test_hstack`, `test_typeof`, two `test_segs` blocks, and `test_f_acos`. This is broad library evidence, not the complete BOSL2
   module suite.
 
 ## Warned divergences
@@ -109,7 +108,7 @@ at runtime or be justified as permanent.
 ## Closed since M0
 
 The current gates are `corpus/echo` **26/26**, geometry **81/81**, and BOSL2
-**503/513** with ten explicit expected failures. Individual closures below state
+**504/513** with nine explicit expected failures. Individual closures below state
 their oracle or regression evidence where relevant:
 
 - **Operands of booleans.** Each statement inside `difference()`,

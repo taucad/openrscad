@@ -4,6 +4,10 @@ use super::{
     hash_all, is_2d, mirror, mult_matrix, render_node, rotate, scale, translate, Ctx, DisplayMode,
     GeomCache, GeomError, Kernel, Mesh, RenderMode, DEFAULT_COLOR,
 };
+#[cfg(any(test, feature = "rust-relation", not(feature = "cpp-relation")))]
+use crate::kernel::rust_manifold::combine;
+#[cfg(any(test, feature = "rust-relation", not(feature = "cpp-relation")))]
+use manifold_rust::{cancel::CancelToken, types::OpType};
 use openrscad_ir::{Node, ProvenanceFrame};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -648,6 +652,9 @@ fn relation_from_parts(
     Ok(result)
 }
 
+#[cfg(feature = "cpp-relation")]
+// Dead under `rust-relation`, as `NativeRelationKernel` is.
+#[cfg_attr(feature = "rust-relation", allow(dead_code))]
 fn balanced_relation<T>(
     mut values: Vec<T>,
     combine: impl Fn(&T, &T) -> Result<T, GeomError>,
@@ -670,10 +677,19 @@ fn balanced_relation<T>(
 }
 
 #[cfg(any(test, feature = "rust-relation", not(feature = "cpp-relation")))]
-struct RustRelationKernel;
+struct RustRelationKernel {
+    cancel: Option<CancelToken>,
+}
 
 #[cfg(any(test, feature = "rust-relation", not(feature = "cpp-relation")))]
 impl RustRelationKernel {
+    /// Stops when `kernel` does.
+    fn new(kernel: &dyn Kernel) -> Self {
+        Self {
+            cancel: kernel.cancel_token().cloned(),
+        }
+    }
+
     fn to_manifold(
         mesh: &RelationMesh,
         keys: &RunKeys,
@@ -717,15 +733,6 @@ impl RustRelationKernel {
             keys,
         )
     }
-
-    fn checked(
-        manifold: manifold_rust::manifold::Manifold,
-    ) -> Result<manifold_rust::manifold::Manifold, GeomError> {
-        match manifold.status() {
-            manifold_rust::types::Error::NoError => Ok(manifold),
-            status => Err(GeomError::Kernel(status.to_string())),
-        }
-    }
 }
 
 #[cfg(any(test, feature = "rust-relation", not(feature = "cpp-relation")))]
@@ -736,11 +743,11 @@ impl RelationKernel for RustRelationKernel {
             .filter(|mesh| !mesh.attributed.mesh.is_empty())
             .map(|mesh| Self::to_manifold(mesh, keys))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = balanced_relation(manifolds, |left, right| Self::checked(left.union(right)))?;
-        result
-            .as_ref()
-            .map(|manifold| Self::from_manifold(manifold, keys))
-            .unwrap_or_else(|| Ok(RelationMesh::empty()))
+        if manifolds.is_empty() {
+            return Ok(RelationMesh::empty());
+        }
+        let result = combine(OpType::Add, manifolds, self.cancel.as_ref())?;
+        Self::from_manifold(&result, keys)
     }
 
     fn difference(
@@ -752,17 +759,11 @@ impl RelationKernel for RustRelationKernel {
         if base.attributed.mesh.is_empty() {
             return Ok(RelationMesh::empty());
         }
-        let base = Self::to_manifold(&base, keys)?;
-        let tools = tools
-            .iter()
-            .filter(|mesh| !mesh.attributed.mesh.is_empty())
+        let manifolds = std::iter::once(&base)
+            .chain(tools.iter().filter(|mesh| !mesh.attributed.mesh.is_empty()))
             .map(|mesh| Self::to_manifold(mesh, keys))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = match balanced_relation(tools, |left, right| Self::checked(left.union(right)))?
-        {
-            Some(tools) => Self::checked(base.difference(&tools))?,
-            None => base,
-        };
+        let result = combine(OpType::Subtract, manifolds, self.cancel.as_ref())?;
         Self::from_manifold(&result, keys)
     }
 
@@ -778,10 +779,8 @@ impl RelationKernel for RustRelationKernel {
             .iter()
             .map(|mesh| Self::to_manifold(mesh, keys))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = balanced_relation(manifolds, |left, right| {
-            Self::checked(left.intersection(right))
-        })?;
-        Self::from_manifold(&result.expect("non-empty relation intersection"), keys)
+        let result = combine(OpType::Intersect, manifolds, self.cancel.as_ref())?;
+        Self::from_manifold(&result, keys)
     }
 }
 
@@ -1590,6 +1589,7 @@ fn union_scene(
     let result = record_boolean(|| ctx.relation.union(meshes, &ctx.run_keys));
     match result {
         Ok(mesh) => Ok(mesh),
+        Err(GeomError::Cancelled) => Err(GeomError::Cancelled),
         Err(error) => {
             ctx.ordinary.errors.push(format!(
                 "union: {error} — showing un-combined geometry (the boolean was skipped)"
@@ -1604,6 +1604,7 @@ fn render_relation(
     active: &ActiveSurface,
     ctx: &mut DetailedCtx,
 ) -> Result<Vec<RelationMesh>, GeomError> {
+    super::check_cancelled(ctx.ordinary.kernel)?;
     match node {
         Node::Empty => Ok(Vec::new()),
         Node::Background(child) => {
@@ -1722,6 +1723,7 @@ fn render_relation(
             let result = record_boolean(|| ctx.relation.difference(base, tools, &ctx.run_keys));
             let mut result = match result {
                 Ok(result) => result,
+                Err(GeomError::Cancelled) => return Err(GeomError::Cancelled),
                 Err(error) => {
                     ctx.ordinary.errors.push(format!(
                         "difference: {error} — showing un-combined geometry (the boolean was skipped)"
@@ -1771,6 +1773,7 @@ fn render_relation(
             let result = record_boolean(|| ctx.relation.intersection(operands, &ctx.run_keys));
             let mut result = match result {
                 Ok(result) => result,
+                Err(GeomError::Cancelled) => return Err(GeomError::Cancelled),
                 Err(error) => {
                     ctx.ordinary.errors.push(format!(
                         "intersection: {error} — showing un-combined geometry (the boolean was skipped)"
@@ -1887,7 +1890,8 @@ pub(crate) fn render_structured_rust_cached(
     kernel: &dyn Kernel,
     cache: &mut GeomCache,
 ) -> Result<StructuredMesh, GeomError> {
-    render_structured_with(node, kernel, &RustRelationKernel, cache, false).map(|result| result.0)
+    render_structured_with(node, kernel, &RustRelationKernel::new(kernel), cache, false)
+        .map(|result| result.0)
 }
 
 #[cfg(feature = "cpp-relation")]
@@ -1907,7 +1911,7 @@ pub fn render_structured_cached_diag(
     include_backgrounds: bool,
 ) -> Result<(StructuredMesh, super::RenderDiagnostics), GeomError> {
     #[cfg(any(feature = "rust-relation", not(feature = "cpp-relation")))]
-    let relation = &RustRelationKernel as &dyn RelationKernel;
+    let relation = &RustRelationKernel::new(kernel) as &dyn RelationKernel;
     #[cfg(all(feature = "cpp-relation", not(feature = "rust-relation")))]
     let relation = &NativeRelationKernel as &dyn RelationKernel;
     render_structured_with(node, kernel, relation, cache, include_backgrounds)

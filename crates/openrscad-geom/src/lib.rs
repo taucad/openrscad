@@ -75,6 +75,7 @@ pub fn render_contours_cached(
     if !is_2d(node) {
         return Ok(None);
     }
+    check_cancelled(kernel)?;
     let mut hashes = HashMap::new();
     hash_all(node, &mut hashes);
     let mut warnings = Vec::new();
@@ -345,10 +346,19 @@ fn render_cached_diag_mode(
     Ok((mesh, RenderDiagnostics { warnings, errors }))
 }
 
+/// Fails once the caller has asked `kernel` to stop.
+fn check_cancelled(kernel: &dyn Kernel) -> Result<(), GeomError> {
+    match kernel.cancel_token() {
+        Some(token) if token.is_cancelled() => Err(GeomError::Cancelled),
+        _ => Ok(()),
+    }
+}
+
 /// Memoized render of one node: cache hit → clone (and replay the subtree's
 /// diagnostics); miss → render, capturing the diagnostics this subtree added, and
 /// store them with the mesh so a later warm hit re-reports them.
 fn render_node(node: &Node, ctx: &mut Ctx) -> Result<Mesh, GeomError> {
+    check_cancelled(ctx.kernel)?;
     let key = mode_key(ctx.hashes[&(node as *const Node)], ctx.mode);
     let tick = ctx.cache.touch();
     if let Some(entry) = ctx.cache.nodes.get_mut(&key) {
@@ -356,9 +366,6 @@ fn render_node(node: &Node, ctx: &mut Ctx) -> Result<Mesh, GeomError> {
         ctx.warnings.extend(entry.warnings.iter().cloned());
         ctx.errors.extend(entry.errors.iter().cloned());
         return Ok(entry.mesh.clone());
-    }
-    if ctx.kernel.is_cancelled() {
-        return Err(GeomError::Cancelled);
     }
     // Everything appended to ctx.warnings/errors while rendering this node is the
     // diagnostics of its subtree; snapshot the lengths to isolate that delta.
@@ -1622,9 +1629,7 @@ fn minkowski_3d(children: &[Node], ctx: &mut Ctx) -> Result<Mesh, GeomError> {
     for op in operands {
         let mut next = Vec::with_capacity(acc.len() * op.len());
         for p in &acc {
-            if ctx.kernel.is_cancelled() {
-                return Err(GeomError::Cancelled);
-            }
+            check_cancelled(ctx.kernel)?;
             for q in &op {
                 next.push(minkowski_pair(p, q));
             }

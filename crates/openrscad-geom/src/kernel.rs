@@ -20,17 +20,18 @@ use manifold_rust::types::OpType;
 /// A constructive-solid-geometry kernel over triangle meshes.
 pub trait Kernel {
     /// Stable identity of the backend, part of every persisted cache blob's
-    /// envelope: meshes from different backends are never interchangeable.
+    /// envelope: meshes from different backends are never interchangeable. Name
+    /// the generation too, so a fix to the backend refuses meshes made without it.
     fn id(&self) -> &'static str;
     fn union(&self, meshes: Vec<Mesh>) -> Result<Mesh, GeomError>;
     fn difference(&self, base: Mesh, tools: Vec<Mesh>) -> Result<Mesh, GeomError>;
     fn intersection(&self, meshes: Vec<Mesh>) -> Result<Mesh, GeomError>;
     /// Convex hull of all vertices in the given meshes.
     fn hull(&self, meshes: Vec<Mesh>) -> Result<Mesh, GeomError>;
-    /// Whether the caller has asked this kernel to stop. A render checks it
-    /// between nodes and gives up with [`GeomError::Cancelled`].
-    fn is_cancelled(&self) -> bool {
-        false
+    /// The token that stops this kernel, if it can be stopped. A render checks
+    /// it between nodes and gives up with [`GeomError::Cancelled`].
+    fn cancel_token(&self) -> Option<&CancelToken> {
+        None
     }
 }
 
@@ -97,7 +98,7 @@ impl RustManifoldKernel {
 /// Backward-compatible name for the former browser kernel.
 pub type BoolmeshKernel = RustManifoldKernel;
 
-mod rust_manifold {
+pub(crate) mod rust_manifold {
     use super::*;
     use manifold_rust::csg_tree::CsgNode;
     use manifold_rust::manifold::Manifold;
@@ -151,7 +152,7 @@ mod rust_manifold {
     /// The CSG tree joins operands whose bounding boxes are apart without a
     /// boolean, so a plate of separate holes costs one subtraction instead of
     /// one union per hole.
-    pub(super) fn combine(
+    pub(crate) fn combine(
         op: OpType,
         mans: Vec<Manifold>,
         cancel: Option<&CancelToken>,
@@ -176,7 +177,7 @@ mod rust_manifold {
 
 impl Kernel for RustManifoldKernel {
     fn id(&self) -> &'static str {
-        "manifold-rust"
+        "manifold-rust-0.19"
     }
     fn union(&self, meshes: Vec<Mesh>) -> Result<Mesh, GeomError> {
         let mans = meshes
@@ -219,8 +220,8 @@ impl Kernel for RustManifoldKernel {
         Ok(crate::hull::convex_hull(&all_points(&meshes)))
     }
 
-    fn is_cancelled(&self) -> bool {
-        manifold_rust::cancel::is_cancelled(self.cancel.as_ref())
+    fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
     }
 }
 
@@ -424,6 +425,18 @@ mod tests {
 
         let whole = render_cached(&node, &RustManifoldKernel::new(), &mut cache).unwrap();
         assert!((whole.volume() - 960.0).abs() < 1e-9);
+
+        // Every entry point answers the same way, with the mesh cached too.
+        let square = Node::Square {
+            size: [1.0, 1.0],
+            center: false,
+        };
+        let warm = render_cached(&node, &kernel, &mut cache);
+        assert!(matches!(warm, Err(GeomError::Cancelled)));
+        let structured = crate::render_structured_rust_cached(&node, &kernel, &mut cache);
+        assert!(matches!(structured, Err(GeomError::Cancelled)));
+        let contours = crate::render_contours_cached(&square, &kernel, &mut cache);
+        assert!(matches!(contours, Err(GeomError::Cancelled)));
     }
 
     #[test]

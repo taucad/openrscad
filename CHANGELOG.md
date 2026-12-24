@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.11.0-beta.6
+
+### Minor Changes
+
+- [#11](https://github.com/taucad/openrscad/pull/11) [`b8ba932`](https://github.com/taucad/openrscad/commit/b8ba932a3e34c47942d940d9fb4b9c77d2173b53) Thanks [@rifont](https://github.com/rifont)! - Fix wrong solids from subtracting many parts, build such models about twice as fast, and let a host stop a render part-way.
+
+  The pure-Rust geometry kernel moves from `manifold-rust` 0.9 to 0.19. The old version could leave walls inside a plate with a grid of holes and get its volume wrong, with no error; the result now matches the C++ kernel. Operands that do not touch are joined without a boolean, so a plate with 144 holes costs one subtraction. Meshes can also have fewer triangles on flat faces.
+
+  `RustManifoldKernel::with_cancel` takes a `CancelToken`: cancelling it stops the render, inside a boolean too, with `GeomError::Cancelled`, and nothing unfinished is cached. The new `parallel` feature of `openrscad-geom` runs these booleans on several threads. Saved geometry caches from earlier versions are refused, so a wrong solid cannot come back from one. Rust hosts create the kernel with `RustManifoldKernel::new()`; it is no longer a unit struct.
+
+- [#14](https://github.com/taucad/openrscad/pull/14) [`d8e9e3b`](https://github.com/taucad/openrscad/commit/d8e9e3b13d5c5b8b06690a7a0a3d3361bf5bf28d) Thanks [@rifont](https://github.com/rifont)! - GLB previews are up to 20 times faster after a slider change, with the same bytes out. Finished booleans are now kept between renders with the colours and owners of their faces, so an edit cuts only the parts it reaches. A polyhedron's triangles find their authored face without searching every face, which was most of the time for a sampled surface: a 41,000-triangle vase went from 1.4 seconds to under 0.1. Writing the file does its bookkeeping per surface instead of per triangle.
+
+  `renderToGlb` takes `measure: false` to leave out the volume and area. The parts are then never fused into one solid, which is often most of a render and changes nothing on screen; `volume` and `area` are NaN, and the counts are those of the separate parts. The default still measures. Rust callers: `render_structured_cached_diag` takes the same choice, and `ExportOptions` has a `measure` field.
+
+### Patch Changes
+
+- [#13](https://github.com/taucad/openrscad/pull/13) [`2f243b0`](https://github.com/taucad/openrscad/commit/2f243b0d8ff2286f51c79587cb06b481d04c177a) Thanks [@rifont](https://github.com/rifont)! - Free functions and modules after every evaluation. Each run used to keep the scopes they were defined in, so memory grew with every edit in a long-lived host.
+
+- [#15](https://github.com/taucad/openrscad/pull/15) [`5316e45`](https://github.com/taucad/openrscad/commit/5316e45c28db403662c66b9a74c58c6b71af56e8) Thanks [@rifont](https://github.com/rifont)! - Many models that came out wrong now match OpenSCAD, above all those that use BOSL2:
+
+  - A `for`, `if` or `let` inside `difference()`, `intersection()` or `minkowski()` is one operand, so the copies a loop makes are no longer cut from each other, and one that makes nothing still takes its place.
+  - A module named like a built-in one, such as a library's own `cube()`, replaces it. A `use`d file no longer sees the main file's variables and definitions, files that `use` each other see each other's, and `$children` belongs to the module it is written in.
+  - `rotate_extrude()` keeps holes in its profile open and accepts a profile that was cut at the axis.
+  - `hull()` no longer folds when many points are almost in one plane.
+  - `polyhedron()` keeps a closed surface closed whatever the shape of its faces, bends a face that is not flat the way OpenSCAD does, and turns a surface that is inside out.
+  - `linear_extrude()` takes outlines that touch themselves, such as gear teeth.
+  - `[for (; condition; step) …]` parses, adding vectors of different lengths keeps the shorter length, and `search()` finds a vector in the first column of a table.
+
 ## 0.11.0-beta.5
 
 ### Minor Changes

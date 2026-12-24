@@ -108,9 +108,16 @@ at runtime or be justified as permanent.
 
 ## Closed since M0
 
-The current gates are `corpus/echo` **25/25**, geometry **81/81**, and BOSL2
+The current gates are `corpus/echo` **26/26**, geometry **81/81**, and BOSL2
 **503/513** with ten explicit expected failures. Individual closures below state
 their oracle or regression evidence where relevant:
+
+- **Operands of booleans.** Each statement inside `difference()`,
+  `intersection()` and `minkowski()` is one operand: a loop, condition or `let`
+  is joined first, an empty one keeps its place, and `echo`, `assert`, `%`, `*`,
+  an `if` that is not taken and an unknown module take none. Compared with
+  OpenSCAD 2021.01, as were 402 of BOSL2's documentation examples by volume and
+  bounds.
 
 - **Initial Track F closures.** Named `multmatrix`, positional cylinder/text
   arguments, `intersection_for`, `$parent_modules`/`parent_module()`, raw

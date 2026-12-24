@@ -682,73 +682,6 @@ fn signed_area(c: &[Point2]) -> f64 {
     a / 2.0
 }
 
-/// Ear-clipping triangulation of a single simple polygon. Returns index
-/// triples into `poly`. Assumes no holes; input is made CCW.
-fn triangulate_simple(poly: &[Point2]) -> Vec<[usize; 3]> {
-    let n = poly.len();
-    if n < 3 {
-        return Vec::new();
-    }
-    // Work on an index list, CCW.
-    let mut idx: Vec<usize> = (0..n).collect();
-    if signed_area(poly) < 0.0 {
-        idx.reverse();
-    }
-
-    let cross = |o: Point2, a: Point2, b: Point2| {
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-    };
-    let in_tri = |p: Point2, a: Point2, b: Point2, c: Point2| {
-        let d1 = cross(a, b, p);
-        let d2 = cross(b, c, p);
-        let d3 = cross(c, a, p);
-        let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-        let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-        !(neg && pos)
-    };
-
-    let mut tris = Vec::new();
-    let mut guard = 0;
-    while idx.len() > 3 {
-        let m = idx.len();
-        let mut clipped = false;
-        for i in 0..m {
-            let ia = idx[(i + m - 1) % m];
-            let ib = idx[i];
-            let ic = idx[(i + 1) % m];
-            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
-            if cross(a, b, c) <= 0.0 {
-                continue; // reflex or degenerate
-            }
-            // no other vertex inside this ear
-            let mut ear = true;
-            for &j in &idx {
-                if j == ia || j == ib || j == ic {
-                    continue;
-                }
-                if in_tri(poly[j], a, b, c) {
-                    ear = false;
-                    break;
-                }
-            }
-            if ear {
-                tris.push([ia, ib, ic]);
-                idx.remove(i);
-                clipped = true;
-                break;
-            }
-        }
-        guard += 1;
-        if !clipped || guard > n + 5 {
-            break; // degenerate; stop
-        }
-    }
-    if idx.len() == 3 {
-        tris.push([idx[0], idx[1], idx[2]]);
-    }
-    tris
-}
-
 /// Is `pt` inside the simple polygon `poly` (ray-cast, even-odd)?
 fn point_in_polygon(poly: &[Point2], pt: Point2) -> bool {
     let n = poly.len();
@@ -951,6 +884,12 @@ pub fn rotate_extrude(contours: &[Contour], angle: f64, frags: FragmentSpec) -> 
     // one that crosses it.  Treat the whole contour set as one profile: two
     // disjoint contours on opposite sides are invalid for the same reason as a
     // single crossing contour.  Points on the axis are allowed.
+    // Cutting a profile at the axis leaves points a rounding error away from it,
+    // often on the far side, so points that close are put on it.
+    let contours: Vec<Contour> = contours
+        .iter()
+        .map(|contour| contour.iter().map(on_axis).collect())
+        .collect();
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     for p in contours.iter().flatten() {
@@ -980,63 +919,82 @@ pub fn rotate_extrude(contours: &[Contour], angle: f64, frags: FragmentSpec) -> 
     } else {
         ((full_steps as f64 * sweep.abs() / 360.0).ceil() as u32).max(1)
     };
-    for c in contours {
-        revolve_one(&mut mesh, c, sweep, steps, full);
+    let (points, ranges, cap_tris) = prepare(&contours);
+    let ring_count = if full { steps } else { steps + 1 };
+
+    // Contours joined by the end caps, an outline with its holes, take one block
+    // of vertices that holds a whole profile per ring. A full turn has no caps,
+    // so there every contour has its own block.
+    let mut contour_of = Vec::with_capacity(points.len());
+    for (contour, &(_, len)) in ranges.iter().enumerate() {
+        contour_of.extend(std::iter::repeat_n(contour, len));
+    }
+    let mut block_of: Vec<usize> = (0..ranges.len()).collect();
+    if !full {
+        for t in &cap_tris {
+            let blocks = t.map(|i| block_of[contour_of[i as usize]]);
+            let first = blocks[0].min(blocks[1]).min(blocks[2]);
+            for block in &mut block_of {
+                if blocks.contains(block) {
+                    *block = first;
+                }
+            }
+        }
+    }
+    // Where each point's first vertex is, and how far on its next ring is.
+    let mut first = vec![0; points.len()];
+    let mut stride = vec![0; points.len()];
+    for block in 0..ranges.len() {
+        let members: Vec<usize> = (0..points.len())
+            .filter(|&i| block_of[contour_of[i]] == block)
+            .collect();
+        for (offset, &i) in members.iter().enumerate() {
+            first[i] = (mesh.verts.len() + offset) as u32;
+            stride[i] = members.len() as u32;
+        }
+        for k in 0..ring_count {
+            let th = (sweep * k as f64 / steps as f64).to_radians();
+            let (s, c) = (libm::sin(th), libm::cos(th));
+            for &i in &members {
+                // 2D point (x=radius, y=height) -> 3D ring.
+                let p = points[i];
+                mesh.verts.push([p[0] * c, p[0] * s, p[1]]);
+            }
+        }
+    }
+    let ring = |k: u32, i: usize| first[i] + (k % ring_count) * stride[i];
+
+    // Walls span `steps` sectors whether or not the sweep is a full revolution
+    // (the extra open-arc ring is a cap boundary, not another wall sector).
+    for &(start, len) in &ranges {
+        for k in 0..steps {
+            for i in 0..len {
+                let (i, j) = (start + i, start + (i + 1) % len);
+                let (a, b) = (ring(k, i), ring(k, j));
+                let (cc, d) = (ring(k + 1, j), ring(k + 1, i));
+                mesh.tris.push([a, b, cc]);
+                mesh.tris.push([a, cc, d]);
+            }
+        }
+    }
+    // End caps for a partial sweep, holes left open.
+    if !full {
+        for t in &cap_tris {
+            let [a, b, c] = t.map(|i| i as usize);
+            mesh.tris.push([ring(0, a), ring(0, c), ring(0, b)]);
+            mesh.tris
+                .push([ring(steps, a), ring(steps, b), ring(steps, c)]);
+        }
     }
     mesh.ensure_outward();
     mesh
 }
 
-fn revolve_one(mesh: &mut Mesh, contour: &[Point2], angle: f64, steps: u32, full: bool) {
-    if contour.len() < 3 {
-        return;
-    }
-    let owned: Vec<Point2>;
-    let contour: &[Point2] = if signed_area(contour) < 0.0 {
-        owned = contour.iter().rev().cloned().collect();
-        &owned
+fn on_axis(p: &Point2) -> Point2 {
+    if p[0].abs() < 1e-6 {
+        [0.0, p[1]]
     } else {
-        contour
-    };
-    let n = contour.len();
-    let base = mesh.verts.len() as u32;
-    let ring_count = if full { steps } else { steps + 1 };
-    for k in 0..ring_count {
-        let frac = k as f64 / steps as f64;
-        let th = (angle * frac).to_radians();
-        let (s, c) = (libm::sin(th), libm::cos(th));
-        for p in contour {
-            // 2D point (x=radius, y=height) -> 3D ring.
-            mesh.verts.push([p[0] * c, p[0] * s, p[1]]);
-        }
-    }
-    let ring = |k: u32, i: usize| base + (k % ring_count) * n as u32 + i as u32;
-    // Walls span `steps` sectors whether or not the sweep is a full revolution
-    // (the extra open-arc ring is a cap boundary, not another wall sector).
-    let wall_steps = steps;
-    for k in 0..wall_steps {
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let a = ring(k, i);
-            let b = ring(k, j);
-            let cc = ring(k + 1, j);
-            let d = ring(k + 1, i);
-            mesh.tris.push([a, b, cc]);
-            mesh.tris.push([a, cc, d]);
-        }
-    }
-    // End caps for a partial sweep.
-    if !full {
-        let tris = triangulate_simple(contour);
-        for tri in &tris {
-            mesh.tris
-                .push([ring(0, tri[0]), ring(0, tri[2]), ring(0, tri[1])]);
-            mesh.tris.push([
-                ring(steps, tri[0]),
-                ring(steps, tri[1]),
-                ring(steps, tri[2]),
-            ]);
-        }
+        *p
     }
 }
 
@@ -1065,6 +1023,27 @@ mod rotate_extrude_tests {
         assert_eq!(mesh.tris.len(), 52);
         assert!((lo[0] + 12.0).abs() < 1e-9 && hi[0].abs() < 1e-9);
         assert!((lo[1] + 12.0).abs() < 1e-9 && hi[1].abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotate_extrude_accepts_a_profile_cut_at_the_axis() {
+        let half = boolean_2d(&[rect(-3.0, 3.0)], &[rect(0.0, 100.3)], Bop::Intersection);
+        assert!(!rotate_extrude(&half, 360.0, spec(24.0)).is_empty());
+        assert!(!rotate_extrude(&[rect(-1e-9, 1.0)], 360.0, spec(24.0)).is_empty());
+    }
+
+    #[test]
+    fn rotate_extrude_keeps_holes_open() {
+        let ring = [
+            rect(10.0, 14.0),
+            vec![[11.0, 0.2], [13.0, 0.2], [13.0, 0.8], [11.0, 0.8]],
+        ];
+        for angle in [360.0, 90.0, -90.0] {
+            let volume =
+                |contours: &[Contour]| rotate_extrude(contours, angle, spec(24.0)).signed_volume();
+            let (outer, hole) = (volume(&ring[..1]), volume(&ring[1..]));
+            assert!((volume(&ring) - (outer - hole)).abs() < 1e-9 && hole > 1.0);
+        }
     }
 
     #[test]

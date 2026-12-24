@@ -5,7 +5,9 @@
 //! reconstructed carefully from the documented behavior.
 
 use crate::mesh::{cross, norm, sub, Mesh};
+use manifold_rust::{linalg::Vec2, polygon::triangulate_idx, types::PolyVert};
 use openrscad_ir::FragmentSpec;
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 /// OpenSCAD's `GRID_FINE` threshold below which a primitive collapses to the
@@ -38,14 +40,199 @@ fn circle_point(r: f64, i: u32, n: u32) -> [f64; 2] {
 /// historical fan (and therefore its stable triangle order); simple concave
 /// faces are projected to their dominant 2D plane and triangulated with earcut.
 /// Invalid indices and degenerate, self-intersecting, or materially non-planar
-/// faces are skipped rather than leaving unsafe triangle references in the mesh.
+/// faces are skipped rather than leaving unsafe triangle references in the mesh,
+/// unless the surface has gaps without them and [`cover_face`] closes more.
+///
+/// A closed surface whose faces all look inwards is turned outwards: libraries make one from a
+/// profile given in the other direction, and OpenSCAD's booleans treat both alike.
 pub fn polyhedron(points: &[[f64; 3]], faces: &[Vec<u32>]) -> Mesh {
-    let verts = points.to_vec();
-    let mut tris = Vec::new();
-    for face in faces {
-        tris.extend(triangulate_face(points, face));
+    let mut mesh = surface(points, faces);
+    if mesh.signed_volume() < 0.0 && unpaired_sides(&mesh) == 0 {
+        mesh.flip_winding();
     }
-    Mesh { verts, tris }
+    mesh
+}
+
+fn surface(points: &[[f64; 3]], faces: &[Vec<u32>]) -> Mesh {
+    let mut tris = Vec::new();
+    let mut whole = true;
+    for face in faces {
+        let made = triangulate_face(points, face);
+        // Every polygon has two triangles fewer than corners. With less, a side of it is missing.
+        whole &= made.len() + 2 == face.len();
+        tris.extend(made);
+    }
+    let mesh = Mesh {
+        verts: points.to_vec(),
+        tris,
+    };
+    if whole {
+        return mesh;
+    }
+    let gaps = unpaired_sides(&mesh);
+    if gaps == 0 {
+        return mesh;
+    }
+    let covered = Mesh {
+        verts: points.to_vec(),
+        tris: faces.iter().flat_map(|f| cover_face(points, f)).collect(),
+    };
+    if unpaired_sides(&covered) < gaps {
+        covered
+    } else {
+        mesh
+    }
+}
+
+/// Sides of triangles with no triangle on the other side, once equal corners are one.
+fn unpaired_sides(mesh: &Mesh) -> usize {
+    let mut sides: HashMap<(u32, u32), i32> = HashMap::new();
+    for t in mesh.welded(1e-7).tris {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *sides.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+    }
+    sides.values().filter(|n| **n != 0).count()
+}
+
+/// Triangulate a face so that each of its sides belongs to one triangle, whatever its shape: with
+/// corners on one line, no area, a bridge to a hole that is walked twice, or slightly bent.
+/// Libraries such as BOSL2 make such faces, and a surface that lacks one of them is not a solid.
+fn cover_face(points: &[[f64; 3]], face: &[u32]) -> Vec<[u32; 3]> {
+    let valid = |id: &u32| {
+        points
+            .get(*id as usize)
+            .is_some_and(|p| p.iter().all(|x| x.is_finite()))
+    };
+    if face.len() < 3 || !face.iter().all(valid) {
+        return Vec::new();
+    }
+    let at = |i: usize| points[face[i % face.len()] as usize];
+    let origin = at(0);
+    let normal = (1..face.len() - 1).fold([0.0; 3], |sum, i| {
+        let n = cross(sub(at(i), origin), sub(at(i + 1), origin));
+        [sum[0] + n[0], sum[1] + n[1], sum[2] + n[2]]
+    });
+    // Drop the normal's largest coordinate, and keep the winding.
+    let size = normal.map(f64::abs);
+    let (u, v, flat) = if size[0] >= size[1] && size[0] >= size[2] {
+        (1, 2, normal[0])
+    } else if size[1] >= size[2] {
+        (2, 0, normal[1])
+    } else {
+        (0, 1, normal[2])
+    };
+    let mut corners: Vec<PolyVert> = (0..face.len())
+        .map(|i| {
+            let p = sub(at(i), origin);
+            PolyVert {
+                pos: Vec2::new(p[u], p[v]),
+                idx: i as i32,
+            }
+        })
+        .collect();
+    let backwards = flat < 0.0;
+    if backwards {
+        corners.reverse();
+    }
+    let mut tris: Vec<[usize; 3]> = triangulate_idx(&vec![corners], -1.0, true)
+        .into_iter()
+        .map(|t| [t.x, t.y, t.z].map(|i| i as usize))
+        .collect();
+    let spatial: Vec<[f64; 3]> = (0..face.len()).map(|i| sub(at(i), origin)).collect();
+    settle(&spatial, (u, v), backwards, &mut tris);
+    // OpenSCAD's winding is opposite ours.
+    tris.into_iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| face[i]);
+            if backwards {
+                [a, b, c]
+            } else {
+                [a, c, b]
+            }
+        })
+        .collect()
+}
+
+/// Turn inner sides of a triangulated face until no corner lies inside another triangle's circle
+/// (Delaunay), seen along the axis that was dropped. On a bent face this decides its shape. Where
+/// corners share a circle, as on a round end that follows a cylinder, both choices are equally
+/// good, and the one that bulges outwards is taken.
+fn settle(corners: &[[f64; 3]], (u, v): (usize, usize), forwards: bool, tris: &mut [[usize; 3]]) {
+    let size = corners
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, x| m.max(x.abs()));
+    if size == 0.0 {
+        return;
+    }
+    let flat = |i: usize| [corners[i][u] / size, corners[i][v] / size];
+    let turn = |a: usize, b: usize, c: usize| {
+        let (a, b, c) = (flat(a), flat(b), flat(c));
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let in_circle = |a: usize, b: usize, c: usize, d: usize| {
+        let d = flat(d);
+        let row = |i: usize| {
+            let p = flat(i);
+            let (x, y) = (p[0] - d[0], p[1] - d[1]);
+            [x, y, x * x + y * y]
+        };
+        let (a, b, c) = (row(a), row(b), row(c));
+        let n = cross(b, c);
+        a[0] * n[0] + a[1] * n[1] + a[2] * n[2]
+    };
+    let above = |a: usize, b: usize, c: usize, d: usize| {
+        let n = cross(sub(corners[b], corners[a]), sub(corners[c], corners[a]));
+        let e = sub(corners[d], corners[a]);
+        let height = (n[0] * e[0] + n[1] * e[1] + n[2] * e[2]) / size.powi(3);
+        if forwards {
+            height
+        } else {
+            -height
+        }
+    };
+    // Every turn brings the face closer to the end, so few passes are needed; the limit is for
+    // rounding errors that would have two sides take turns.
+    for _ in 0..corners.len() {
+        let mut sides: HashMap<(usize, usize), usize> = HashMap::new();
+        for (at, t) in tris.iter().enumerate() {
+            for k in 0..3 {
+                sides.insert((t[k], t[(k + 1) % 3]), at);
+            }
+        }
+        let mut touched = vec![false; tris.len()];
+        let mut settled = true;
+        for one in 0..tris.len() {
+            for k in 0..3 {
+                let t = tris[one];
+                let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+                let Some(&other) = sides.get(&(b, a)) else {
+                    continue;
+                };
+                if touched[one] || touched[other] || other == one {
+                    continue;
+                }
+                let Some(&d) = tris[other].iter().find(|&&i| i != a && i != b) else {
+                    continue;
+                };
+                if turn(c, a, d) < 1e-12 || turn(d, b, c) < 1e-12 {
+                    continue;
+                }
+                let inside = in_circle(a, b, c, d);
+                if inside > 1e-9 || (inside > -1e-9 && above(a, b, c, d) > 1e-9) {
+                    tris[one] = [c, a, d];
+                    tris[other] = [d, b, c];
+                    touched[one] = true;
+                    touched[other] = true;
+                    settled = false;
+                }
+            }
+        }
+        if settled {
+            return;
+        }
+    }
 }
 
 /// Validate and triangulate one polygonal face. An empty result means the face
@@ -627,6 +814,95 @@ mod tests {
         let mesh = polyhedron(&points, &[vec![0, 1, 2, 3]]);
         assert_eq!(mesh.tris, vec![[0, 2, 1], [0, 3, 2]]);
         assert!((mesh.surface_area() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn polyhedron_bulges_where_a_round_end_follows_a_cylinder() {
+        // A round post whose top follows a cylinder of radius 5 along x.
+        let n = 24;
+        let ring = |top: bool| {
+            (0..n).map(move |i| {
+                let (y, x) = (2.0 * PI * i as f64 / n as f64).sin_cos();
+                let (x, y) = (3.0 * x, 3.0 * y);
+                [x, y, if top { (25.0 - y * y).sqrt() } else { 0.0 }]
+            })
+        };
+        let points: Vec<[f64; 3]> = ring(false).chain(ring(true)).collect();
+        let mut faces: Vec<Vec<u32>> = (0..n)
+            .map(|i| vec![i, i + n, (i + 1) % n + n, (i + 1) % n])
+            .collect();
+        faces.push((0..n).collect());
+        faces.push((n..2 * n).rev().collect());
+        let mesh = polyhedron(&points, &faces);
+        assert_eq!(unpaired_sides(&mesh), 0);
+        // By slices along x; a hollow top would hold 4 % less.
+        let steps = 2000;
+        let exact: f64 = (0..steps)
+            .map(|i| -3.0 + 6.0 * (i as f64 + 0.5) / steps as f64)
+            .map(|y| 2.0 * (9.0 - y * y).sqrt() * (25.0 - y * y).sqrt() * 6.0 / steps as f64)
+            .sum();
+        assert!(
+            (mesh.volume() / exact - 1.0).abs() < 0.02,
+            "{} {exact}",
+            mesh.volume()
+        );
+    }
+
+    #[test]
+    fn polyhedron_stays_closed_whatever_its_faces() {
+        // A box whose top is one bent face with an extra corner in the middle of a side, and whose
+        // front has that corner as a face with no area.
+        let box_with = |lift: f64| {
+            let points = vec![
+                [0.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 4.0, 0.0],
+                [0.0, 4.0, 0.0],
+                [0.0, 0.0, 2.0],
+                [4.0, 0.0, 2.0],
+                [4.0, 4.0, 2.0 + lift],
+                [0.0, 4.0, 2.0],
+                [2.0, 0.0, 2.0],
+            ];
+            let faces = vec![
+                vec![0, 1, 2, 3],
+                vec![4, 7, 6, 5, 8],
+                vec![0, 4, 5, 1],
+                vec![4, 8, 5],
+                vec![1, 5, 6, 2],
+                vec![2, 6, 7, 3],
+                vec![3, 7, 4, 0],
+            ];
+            polyhedron(&points, &faces)
+        };
+        for lift in [0.0, 1e-6, 0.1] {
+            let mesh = box_with(lift);
+            assert_eq!(unpaired_sides(&mesh), 0, "lift {lift}");
+            assert!((mesh.signed_volume() - 32.0).abs() < 0.6, "lift {lift}");
+        }
+    }
+
+    #[test]
+    fn polyhedron_covers_a_face_with_a_bridged_hole() {
+        // A square tube. Each end is one face that walks the bridge between its outlines twice.
+        let mut points = Vec::new();
+        for z in [0.0, 3.0] {
+            for (lo, hi) in [(0.0, 6.0), (2.0, 4.0)] {
+                points.extend([[lo, lo, z], [hi, lo, z], [hi, hi, z], [lo, hi, z]]);
+            }
+        }
+        let mut faces = vec![
+            vec![0, 1, 2, 3, 0, 4, 7, 6, 5, 4],
+            vec![8, 12, 13, 14, 15, 12, 8, 11, 10, 9],
+        ];
+        for i in 0..4_u32 {
+            let j = (i + 1) % 4;
+            faces.push(vec![i, i + 8, j + 8, j]);
+            faces.push(vec![i + 4, j + 4, j + 12, i + 12]);
+        }
+        let mesh = polyhedron(&points, &faces);
+        assert_eq!(unpaired_sides(&mesh), 0);
+        assert!((mesh.signed_volume() - 96.0).abs() < 1e-9);
     }
 
     #[test]

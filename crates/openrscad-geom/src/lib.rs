@@ -1256,20 +1256,28 @@ fn render_uncached(node: &Node, ctx: &mut Ctx) -> Result<Mesh, GeomError> {
             scale,
             slices,
             child,
-        } => extrude_csg(
-            child,
-            &|cs| shape2d::linear_extrude(cs, *height, *center, *twist, *scale, *slices),
-            ctx,
-        ),
+        } => {
+            let extrude = |cs: &[shape2d::Contour]| {
+                shape2d::linear_extrude(cs, *height, *center, *twist, *scale, *slices)
+            };
+            match extrude_csg(child, &extrude, ctx) {
+                // An outline that touches or crosses itself, as gear teeth can,
+                // is no solid by itself. Combined in 2D it still has a shape.
+                Err(GeomError::Kernel(_)) => Ok(extrude(&render2d_lowered(child, ctx)?)),
+                made => made,
+            }
+        }
         Node::RotateExtrude {
             angle,
             frags,
             child,
-        } => extrude_csg(
-            child,
-            &|cs| shape2d::rotate_extrude(cs, *angle, *frags),
-            ctx,
-        ),
+        } => {
+            // The profile is combined in 2D first: a child may cross the axis
+            // where the whole does not, and the widest point of the whole sets
+            // the number of steps.
+            let contours = render2d_lowered(child, ctx)?;
+            Ok(shape2d::rotate_extrude(&contours, *angle, *frags))
+        }
         Node::Projection { cut, child } => {
             // Contour extraction assumes clean geometry; a preview-concatenated
             // child (overlapping internal walls) would spawn spurious contours,

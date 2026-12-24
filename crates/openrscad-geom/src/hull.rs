@@ -1,163 +1,44 @@
-//! Pure-Rust 3D convex hull (incremental) for the wasm kernel path. The native
-//! kernel uses the C++ Manifold hull, which is more robust; this covers the
-//! common cases (hulls of primitive vertex clouds) on wasm.
+//! 3D convex hull of a point cloud.
 
-use crate::mesh::{cross, norm, sub, Mesh};
+use crate::kernel::rust_manifold;
+use crate::mesh::Mesh;
+use manifold_rust::{linalg::Vec3, manifold::Manifold};
 
 type P = [f64; 3];
 
-fn dot(a: P, b: P) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Convex hull of a point cloud.
+/// Convex hull of a point cloud, or an empty mesh when the points lie in one plane.
+///
+/// The kernel's hull decides which side of a face a point is on exactly. That
+/// matters for the clouds that models make: two outlines one above the other
+/// have many points that are almost, but not quite, in one plane, and a
+/// tolerance there folds the hull.
 pub fn convex_hull(pts: &[P]) -> Mesh {
-    if pts.len() < 4 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pts {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
+        }
+    }
+    let size = (0..3).fold(0.0_f64, |m, axis| m.max(hi[axis] - lo[axis]));
+    // Not a number, or a single place.
+    if !(size.is_finite() && size > 0.0) {
         return Mesh::new();
     }
-    let n = pts.len();
-
-    // --- initial tetrahedron ---
-    // Two most-separated points along the largest-spread axis.
-    let (mut i0, mut i1) = (0usize, 0usize);
-    let mut best = -1.0;
-    // extremes along each axis give good starting candidates
-    let mut ext = Vec::new();
-    #[allow(clippy::needless_range_loop)] // `axis` indexes the [f64; 3] coordinate
-    for axis in 0..3 {
-        let mut lo = 0;
-        let mut hi = 0;
-        for i in 1..n {
-            if pts[i][axis] < pts[lo][axis] {
-                lo = i;
-            }
-            if pts[i][axis] > pts[hi][axis] {
-                hi = i;
-            }
-        }
-        ext.push(lo);
-        ext.push(hi);
-    }
-    for &a in &ext {
-        for &b in &ext {
-            let d = norm(sub(pts[a], pts[b]));
-            if d > best {
-                best = d;
-                i0 = a;
-                i1 = b;
-            }
-        }
-    }
-    if best <= 1e-12 {
+    let points: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+    let hull = rust_manifold::from_manifold(&Manifold::hull(&points));
+    // Points in one plane still get a sliver.
+    if hull.volume() <= size.powi(3) * 1e-12 {
         return Mesh::new();
     }
-    // farthest point from line i0-i1
-    let line = sub(pts[i1], pts[i0]);
-    let mut i2 = usize::MAX;
-    let mut bestd = 1e-9;
-    for i in 0..n {
-        let d = norm(cross(line, sub(pts[i], pts[i0])));
-        if d > bestd {
-            bestd = d;
-            i2 = i;
-        }
-    }
-    if i2 == usize::MAX {
-        return Mesh::new();
-    }
-    // farthest point from plane (i0,i1,i2)
-    let nrm = cross(sub(pts[i1], pts[i0]), sub(pts[i2], pts[i0]));
-    let mut i3 = usize::MAX;
-    let mut bestd = 1e-9;
-    for i in 0..n {
-        let d = dot(nrm, sub(pts[i], pts[i0])).abs();
-        if d > bestd {
-            bestd = d;
-            i3 = i;
-        }
-    }
-    if i3 == usize::MAX {
-        return Mesh::new();
-    }
-
-    // Oriented faces (outward normals) of the tetra.
-    let centroid = [
-        (pts[i0][0] + pts[i1][0] + pts[i2][0] + pts[i3][0]) / 4.0,
-        (pts[i0][1] + pts[i1][1] + pts[i2][1] + pts[i3][1]) / 4.0,
-        (pts[i0][2] + pts[i1][2] + pts[i2][2] + pts[i3][2]) / 4.0,
-    ];
-    let mut faces: Vec<[usize; 3]> = Vec::new();
-    for f in [[i0, i1, i2], [i0, i1, i3], [i0, i2, i3], [i1, i2, i3]] {
-        faces.push(orient(f, centroid, pts));
-    }
-
-    // --- incremental insertion ---
-    let eps = best * 1e-9;
-    for p in 0..n {
-        if p == i0 || p == i1 || p == i2 || p == i3 {
-            continue;
-        }
-        let pt = pts[p];
-        let visible: Vec<usize> = faces
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| signed_dist(**f, pt, pts) > eps)
-            .map(|(i, _)| i)
-            .collect();
-        if visible.is_empty() {
-            continue;
-        }
-        // Horizon = directed edges of visible faces whose reverse isn't also
-        // in a visible face.
-        let mut edges: std::collections::BTreeSet<(usize, usize)> = Default::default();
-        for &fi in &visible {
-            let f = faces[fi];
-            for &(a, b) in &[(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
-                edges.insert((a, b));
-            }
-        }
-        let horizon: Vec<(usize, usize)> = edges
-            .iter()
-            .filter(|(a, b)| !edges.contains(&(*b, *a)))
-            .cloned()
-            .collect();
-        // Remove visible faces (high indices first).
-        let mut vis_sorted = visible.clone();
-        vis_sorted.sort_unstable_by(|a, b| b.cmp(a));
-        for fi in vis_sorted {
-            faces.swap_remove(fi);
-        }
-        // Add new faces from p to each horizon edge (already outward-oriented).
-        for (a, b) in horizon {
-            faces.push([a, b, p]);
-        }
-    }
-
-    Mesh {
-        verts: pts.to_vec(),
-        tris: faces
-            .iter()
-            .map(|f| [f[0] as u32, f[1] as u32, f[2] as u32])
-            .collect(),
-    }
-}
-
-fn orient(f: [usize; 3], interior: P, pts: &[P]) -> [usize; 3] {
-    if signed_dist(f, interior, pts) > 0.0 {
-        [f[0], f[2], f[1]] // flip so interior is below
-    } else {
-        f
-    }
-}
-
-fn signed_dist(f: [usize; 3], p: P, pts: &[P]) -> f64 {
-    let nrm = cross(sub(pts[f[1]], pts[f[0]]), sub(pts[f[2]], pts[f[0]]));
-    dot(nrm, sub(p, pts[f[0]])) / norm(nrm).max(1e-12)
+    hull
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::{cross, norm, sub};
 
     #[test]
     fn hull_of_cube_corners() {
@@ -176,17 +57,35 @@ mod tests {
         assert!(m.signed_volume() > 0.0);
     }
 
-    /// The horizon set is the one hash container in this crate whose iteration
-    /// order reaches serialized output: it decides the order new faces are
-    /// pushed, hence the triangle order of every hulled solid.
-    ///
-    /// With `std::collections::HashSet` that order changed on every call —
-    /// `RandomState` reseeds per map instance from a thread-local counter — so
-    /// twenty hulls of the same points in one process produced twenty
-    /// different triangle orders, and a long-lived worker emitted two
-    /// different GLBs for the same document (measured on `tau-plaque`:
-    /// 174,992 B / 174,656 B alternating). A `BTreeSet` makes the order a
-    /// property of the geometry instead of the allocator.
+    #[test]
+    fn hull_of_two_outlines_is_convex() {
+        // An ellipse and the outline 2 outside it, 3 above: long thin faces
+        // between corners that are almost in one plane.
+        let mut points = Vec::new();
+        for (extra, z) in [(0.0, 0.0), (0.0, 0.01), (2.0, 3.0), (2.0, 3.01)] {
+            for step in 0..64 {
+                let (sin, cos) = libm::sincos(f64::from(step) * std::f64::consts::TAU / 64.0);
+                let normal = [cos / 24.0, sin / 6.0];
+                let far = extra / normal[0].hypot(normal[1]);
+                points.push([24.0 * cos + normal[0] * far, 6.0 * sin + normal[1] * far, z]);
+            }
+        }
+        let hull = convex_hull(&points);
+        for t in &hull.tris {
+            let [a, b, c] = t.map(|i| hull.verts[i as usize]);
+            let n = cross(sub(b, a), sub(c, a));
+            for p in &points {
+                let d = sub(*p, a);
+                assert!((n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) <= 1e-9 * norm(n).max(1.0));
+            }
+        }
+        let volume = hull.volume();
+        assert!((volume - 1682.5).abs() < 1.0, "{volume}");
+    }
+
+    /// The triangle order of a hull reaches serialized output, so it must come
+    /// from the geometry. An earlier hull kept its faces in a `HashSet`, and a
+    /// long-lived worker wrote two different GLBs for the same document.
     #[test]
     fn convex_hull_triangle_order_is_deterministic() {
         let mut points: Vec<[f64; 3]> = Vec::new();

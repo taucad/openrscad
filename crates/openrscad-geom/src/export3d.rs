@@ -3417,12 +3417,14 @@ mod tests {
     /// Only grouping, structure and metadata changed: every scene renders
     /// exactly the triangles (positions and winding, bit for bit) that the
     /// previous module-grouped exporter wrote. The hashes were taken from that
-    /// exporter (`cd59bec`) with this same reader.
+    /// exporter (`cd59bec`) with this same reader. `bored_block` was taken again
+    /// for `manifold-rust` 0.19, which draws other diagonals across the same two
+    /// bored faces; the solid and the triangle count did not change.
     #[test]
     fn glb_aggregate_triangle_set_is_identical_to_the_previous_grouping() {
         let previous: BTreeMap<&str, (u64, usize)> = BTreeMap::from([
             ("two_cubes", (0xb6ea_cdb6_c7d0_aaa9, 24)),
-            ("bored_block", (0x920e_75a5_ba66_5b85, 112)),
+            ("bored_block", (0xf014_5935_6b6c_aa51, 112)),
             ("sibling_union", (0x017f_f69f_214e_39a3, 28)),
             ("pair", (0xf9bb_3acc_6d27_8ad1, 24)),
             ("two_colour_fused", (0x58fd_1688_15d2_a4dd, 36)),

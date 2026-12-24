@@ -24,6 +24,7 @@ pub use export3d::{
 #[cfg(feature = "cpp-relation")]
 pub use kernel::ManifoldKernel;
 pub use kernel::{BoolmeshKernel, Kernel, RustManifoldKernel};
+pub use manifold_rust::cancel::CancelToken;
 pub use mesh::Mesh;
 pub use shape2d::Contour;
 #[cfg(all(test, feature = "cpp-relation"))]
@@ -74,6 +75,7 @@ pub fn render_contours_cached(
     if !is_2d(node) {
         return Ok(None);
     }
+    check_cancelled(kernel)?;
     let mut hashes = HashMap::new();
     hash_all(node, &mut hashes);
     let mut warnings = Vec::new();
@@ -101,6 +103,9 @@ pub enum GeomError {
     NonManifold(String),
     #[error("structured geometry invariant: {0}")]
     Invariant(String),
+    /// The caller stopped the render; there is no mesh, not even a partial one.
+    #[error("the render was cancelled")]
+    Cancelled,
 }
 
 /// Non-fatal diagnostics from a render that still produced a mesh.
@@ -341,10 +346,19 @@ fn render_cached_diag_mode(
     Ok((mesh, RenderDiagnostics { warnings, errors }))
 }
 
+/// Fails once the caller has asked `kernel` to stop.
+fn check_cancelled(kernel: &dyn Kernel) -> Result<(), GeomError> {
+    match kernel.cancel_token() {
+        Some(token) if token.is_cancelled() => Err(GeomError::Cancelled),
+        _ => Ok(()),
+    }
+}
+
 /// Memoized render of one node: cache hit → clone (and replay the subtree's
 /// diagnostics); miss → render, capturing the diagnostics this subtree added, and
 /// store them with the mesh so a later warm hit re-reports them.
 fn render_node(node: &Node, ctx: &mut Ctx) -> Result<Mesh, GeomError> {
+    check_cancelled(ctx.kernel)?;
     let key = mode_key(ctx.hashes[&(node as *const Node)], ctx.mode);
     let tick = ctx.cache.touch();
     if let Some(entry) = ctx.cache.nodes.get_mut(&key) {
@@ -1173,6 +1187,9 @@ fn boolean_or_fallback(
     let meshes = render_all(children, ctx)?;
     match run(ctx.kernel, meshes) {
         Ok(m) => Ok(m),
+        // A stopped boolean says nothing about the model, so it must not become
+        // the un-combined fallback, which would then be cached as the result.
+        Err(GeomError::Cancelled) => Err(GeomError::Cancelled),
         Err(e) => {
             ctx.errors.push(format!(
                 "{label}: {e} — showing un-combined geometry (the boolean was skipped)"
@@ -1612,6 +1629,7 @@ fn minkowski_3d(children: &[Node], ctx: &mut Ctx) -> Result<Mesh, GeomError> {
     for op in operands {
         let mut next = Vec::with_capacity(acc.len() * op.len());
         for p in &acc {
+            check_cancelled(ctx.kernel)?;
             for q in &op {
                 next.push(minkowski_pair(p, q));
             }

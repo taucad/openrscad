@@ -114,6 +114,19 @@ test("renderToGlb owns preview semantics while exportShape3D owns export semanti
   assert.equal(exported.volume, 8);
 });
 
+test("renderToGlb without measurements writes the same file", async () => {
+  const source = "cube(2); translate([1, 0, 0]) cube(2);";
+  const measured = await renderToGlb(source);
+  const quick = await renderToGlb(source, { measure: false });
+
+  assert.equal(quick.ok, true, quick.error);
+  assert.deepEqual(quick.bytes, measured.bytes);
+  assert.equal(measured.volume, 12);
+  assert.ok(Number.isNaN(quick.volume));
+  assert.ok(Number.isNaN(quick.area));
+  assert.equal(quick.triangleCount, 24);
+});
+
 test("the Node facade exports every supported 3D format", async () => {
   for (const format of ["stl", "off", "obj", "3mf", "amf", "glb"]) {
     const output = await exportShape3D("cube(1);", format);

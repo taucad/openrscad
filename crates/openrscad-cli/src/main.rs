@@ -434,6 +434,7 @@ fn run() -> Result<()> {
                     &openrscad_geom::ManifoldKernel::new(),
                     &mut cache,
                     false,
+                    false,
                 )
                 .context("rendering structured geometry")?;
                 let options = openrscad_geom::Export3DOptions {

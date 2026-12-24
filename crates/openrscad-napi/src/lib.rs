@@ -381,12 +381,15 @@ pub fn export_3d(
                 source_unit_to_meters,
                 coordinate_system,
                 preview: false,
+                ..openrscad_api::ExportOptions::default()
             },
         ),
     }
 }
 
 /// Render a preview-semantics GLB for interactive viewers.
+/// `measure` also fuses the model into one solid to report its volume and area;
+/// without it they are NaN and the counts are those of the parts on screen.
 #[napi(js_name = "render_to_glb")]
 #[allow(clippy::too_many_arguments)]
 pub fn render_to_glb(
@@ -399,6 +402,7 @@ pub fn render_to_glb(
     bin_data: Vec<String>,
     font_blobs: Vec<String>,
     include_edges: bool,
+    measure: bool,
 ) -> ExportShape3DResult {
     if ragged(
         &names,
@@ -426,6 +430,7 @@ pub fn render_to_glb(
             &openrscad_api::ExportOptions {
                 format: "glb".to_string(),
                 include_edges,
+                measure,
                 preview: true,
                 ..openrscad_api::ExportOptions::default()
             },

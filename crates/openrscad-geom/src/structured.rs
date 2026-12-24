@@ -1,8 +1,8 @@
 //! Exact attributed geometry used by structured 3D exporters.
 
 use super::{
-    hash_all, is_2d, mirror, mult_matrix, render_node, rotate, scale, translate, Ctx, DisplayMode,
-    GeomCache, GeomError, Kernel, Mesh, RenderMode, DEFAULT_COLOR,
+    cache_io::StableHasher, hash_all, is_2d, mirror, mult_matrix, render_node, rotate, scale,
+    translate, Ctx, DisplayMode, GeomCache, GeomError, Kernel, Mesh, RenderMode, DEFAULT_COLOR,
 };
 #[cfg(any(test, feature = "rust-relation", not(feature = "cpp-relation")))]
 use crate::kernel::rust_manifold::combine;
@@ -10,6 +10,7 @@ use crate::kernel::rust_manifold::combine;
 use manifold_rust::{cancel::CancelToken, types::OpType};
 use openrscad_ir::{Node, ProvenanceFrame};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use std::cell::RefCell;
 #[cfg(feature = "benchmark-profile")]
@@ -139,15 +140,16 @@ pub(crate) struct MeshSelection {
     pub bounds: Bounds3,
     pub provenance: Vec<ProvenanceFrame>,
     pub attribution: AttributionStatus,
-    pub geometry_hash: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructuredMesh {
     /// Complete authored-scene geometry; structural siblings are not fused.
     pub(crate) exact: AttributedMesh,
-    /// Ordinary exact render used for aggregate measurements and fused exports.
-    pub(crate) aggregate: Mesh,
+    /// The whole model fused into one solid, for its measurements. `None` when
+    /// the caller asked for no measurements: fusing every part is often most of
+    /// a render, and nothing on screen comes from it.
+    pub(crate) aggregate: Option<Mesh>,
     pub(crate) include_display_modes: bool,
     pub(crate) solid_components: Vec<MeshSelection>,
     pub(crate) attributions: Vec<SurfaceAttribution>,
@@ -208,8 +210,8 @@ impl Default for ActiveSurface {
     }
 }
 
-#[derive(Clone)]
-struct RelationMesh {
+#[derive(Clone, Debug)]
+pub(crate) struct RelationMesh {
     attributed: AttributedMesh,
     backside: Vec<bool>,
 }
@@ -232,6 +234,28 @@ impl RelationMesh {
             )));
         }
         Ok(())
+    }
+}
+
+/// A finished boolean with everything it needs to join any later scene: surface
+/// ids index its own table and patch ids count from zero, so the same subtree
+/// is the same value wherever, and whenever, it is rendered.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedRelation {
+    mesh: RelationMesh,
+    surfaces: Vec<SurfaceAttribution>,
+    patches: u64,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    /// See [`super::CachedNode::last_used`].
+    pub(crate) last_used: u64,
+}
+
+impl CachedRelation {
+    pub(crate) fn bytes(&self) -> usize {
+        let per_triangle = size_of::<SurfaceAttributionId>() + size_of::<u64>() + size_of::<bool>();
+        super::cache_io::mesh_bytes(&self.mesh.attributed.mesh)
+            + self.mesh.backside.len() * per_triangle
     }
 }
 
@@ -325,6 +349,22 @@ fn canonical_geometry_hash(mesh: &Mesh, triangles: &[u32]) -> u64 {
     hash
 }
 
+/// The distinct surfaces of some triangles, in the order they first appear. A
+/// part has a handful of surfaces and thousands of triangles, so what is said
+/// about a surface is said once.
+pub(crate) fn surfaces_of(exact: &AttributedMesh, triangles: &[u32]) -> Vec<SurfaceAttributionId> {
+    let mut seen = HashSet::new();
+    let mut last = None;
+    let mut surfaces = Vec::new();
+    for triangle in triangles {
+        let surface = exact.surface_ids[*triangle as usize];
+        if last.replace(surface) != Some(surface) && seen.insert(surface) {
+            surfaces.push(surface);
+        }
+    }
+    surfaces
+}
+
 pub(crate) fn make_selection(
     exact: &AttributedMesh,
     attributions: &[SurfaceAttribution],
@@ -333,8 +373,8 @@ pub(crate) fn make_selection(
     triangles.sort_unstable();
     let mut provenance = Vec::new();
     let mut status = AttributionStatus::Exact;
-    for triangle in &triangles {
-        let surface = &attributions[exact.surface_ids[*triangle as usize].0 as usize];
+    for surface in surfaces_of(exact, &triangles) {
+        let surface = &attributions[surface.0 as usize];
         if surface.status == AttributionStatus::Ambiguous {
             status = AttributionStatus::Ambiguous;
         }
@@ -346,7 +386,6 @@ pub(crate) fn make_selection(
     }
     MeshSelection {
         bounds: selection_bounds(&exact.mesh, &triangles),
-        geometry_hash: canonical_geometry_hash(&exact.mesh, &triangles),
         triangles,
         provenance,
         attribution: status,
@@ -362,7 +401,6 @@ pub(crate) fn spatial_order(left: &MeshSelection, right: &MeshSelection) -> std:
         .then_with(|| left.bounds.max[0].total_cmp(&right.bounds.max[0]))
         .then_with(|| left.bounds.max[1].total_cmp(&right.bounds.max[1]))
         .then_with(|| left.triangles.len().cmp(&right.triangles.len()))
-        .then_with(|| left.geometry_hash.cmp(&right.geometry_hash))
 }
 
 pub(crate) fn components_for_triangles(mesh: &Mesh, triangles: &[u32]) -> Vec<Vec<u32>> {
@@ -388,7 +426,7 @@ pub(crate) fn components_for_triangles(mesh: &Mesh, triangles: &[u32]) -> Vec<Ve
 
 pub(super) fn partition(
     exact: AttributedMesh,
-    aggregate: Mesh,
+    aggregate: Option<Mesh>,
     include_display_modes: bool,
     attributions: Vec<SurfaceAttribution>,
 ) -> Result<StructuredMesh, GeomError> {
@@ -418,7 +456,13 @@ pub(super) fn partition(
         .map(|triangles| make_selection(&exact, &attributions, triangles))
         .collect();
 
-    solid_components.sort_by(spatial_order);
+    // The hash walks every triangle, so only parts that otherwise tie pay for it.
+    solid_components.sort_by(|left, right| {
+        spatial_order(left, right).then_with(|| {
+            canonical_geometry_hash(&exact.mesh, &left.triangles)
+                .cmp(&canonical_geometry_hash(&exact.mesh, &right.triangles))
+        })
+    });
     Ok(StructuredMesh {
         exact,
         aggregate,
@@ -897,6 +941,8 @@ struct DetailedCtx<'a, 'b> {
     include_backgrounds: bool,
     next_patch_id: u64,
     run_keys: RunKeys,
+    /// [`hash_authored`] of every node a relation is built from.
+    authored: HashMap<*const Node, u64>,
 }
 
 impl DetailedCtx<'_, '_> {
@@ -1472,6 +1518,35 @@ fn smooth_components(mesh: &Mesh, patches: &[u64]) -> Vec<u64> {
         .collect()
 }
 
+/// The authored face each triangle was cut from: the first one that names all
+/// three of its vertices.
+fn polyhedron_patch_ids(mesh: &Mesh, faces: &[Vec<u32>]) -> Vec<u64> {
+    // Faces by vertex, in face order. Searching every face for every triangle
+    // is quadratic, and a sampled surface has tens of thousands of each.
+    let mut around: Vec<Vec<u32>> = vec![Vec::new(); mesh.verts.len()];
+    for (index, face) in faces.iter().enumerate() {
+        for vertex in face {
+            if let Some(list) = around.get_mut(*vertex as usize) {
+                if list.last() != Some(&(index as u32)) {
+                    list.push(index as u32);
+                }
+            }
+        }
+    }
+    mesh.tris
+        .iter()
+        .map(|triangle| {
+            let [first, second, third] = triangle.map(|vertex| &around[vertex as usize]);
+            first
+                .iter()
+                .find(|face| {
+                    second.binary_search(face).is_ok() && third.binary_search(face).is_ok()
+                })
+                .map_or(UNCLASSIFIED_PATCH_ID, |face| u64::from(*face))
+        })
+        .collect()
+}
+
 fn source_patch_ids(node: &Node, mesh: &Mesh) -> Vec<u64> {
     match node {
         Node::Cube { .. } => (0..mesh.tris.len())
@@ -1497,16 +1572,7 @@ fn source_patch_ids(node: &Node, mesh: &Mesh) -> Vec<u64> {
                 })
                 .collect()
         }
-        Node::Polyhedron { faces, .. } => mesh
-            .tris
-            .iter()
-            .map(|triangle| {
-                faces
-                    .iter()
-                    .position(|face| triangle.iter().all(|vertex| face.contains(vertex)))
-                    .map_or(UNCLASSIFIED_PATCH_ID, |face| face as u64)
-            })
-            .collect(),
+        Node::Polyhedron { faces, .. } => polyhedron_patch_ids(mesh, faces),
         Node::LinearExtrude { slices, child, .. } => {
             linear_extrude_patch_ids(mesh, *slices, profile_boundary(child))
         }
@@ -1599,6 +1665,225 @@ fn union_scene(
     }
 }
 
+/// The boolean itself, over children rendered as relations.
+fn combine_children(
+    node: &Node,
+    active: &ActiveSurface,
+    ctx: &mut DetailedCtx,
+) -> Result<RelationMesh, GeomError> {
+    match node {
+        Node::Union(children) => {
+            let children = render_children(children, active, ctx)?;
+            union_scene(children, ctx)
+        }
+        Node::Difference(children) => {
+            let Some((base_node, tool_nodes)) = children.split_first() else {
+                return Ok(RelationMesh::empty());
+            };
+            let base_relations = render_relation(base_node, active, ctx)?;
+            let base = union_scene(base_relations, ctx)?;
+            let base_ids: HashSet<_> = base.attributed.surface_ids.iter().copied().collect();
+            let tools = render_children(tool_nodes, active, ctx)?;
+            let mut contributor_ids = base_ids.clone();
+            contributor_ids.extend(
+                tools
+                    .iter()
+                    .flat_map(|tool| tool.attributed.surface_ids.iter().copied()),
+            );
+            let fallback = base.clone();
+            let result = record_boolean(|| ctx.relation.difference(base, tools, &ctx.run_keys));
+            let mut result = match result {
+                Ok(result) => result,
+                Err(GeomError::Cancelled) => return Err(GeomError::Cancelled),
+                Err(error) => {
+                    ctx.ordinary.errors.push(format!(
+                        "difference: {error} — showing un-combined geometry (the boolean was skipped)"
+                    ));
+                    fallback
+                }
+            };
+            if !result.attributed.mesh.is_empty() {
+                let appearance = *base_ids.iter().min().expect("non-empty difference base");
+                let owner = ctx.generated_id(
+                    appearance,
+                    &contributor_ids,
+                    active,
+                    ContributionKind::DifferenceTool,
+                );
+                for (surface, backside) in result
+                    .attributed
+                    .surface_ids
+                    .iter_mut()
+                    .zip(result.backside.iter_mut())
+                {
+                    if *backside || !base_ids.contains(surface) {
+                        *surface = owner;
+                    }
+                    *backside = false;
+                }
+            }
+            Ok(result)
+        }
+        Node::Intersection(children) => {
+            let Some((first_node, remaining)) = children.split_first() else {
+                return Ok(RelationMesh::empty());
+            };
+            let first_relations = render_relation(first_node, active, ctx)?;
+            let first = union_scene(first_relations, ctx)?;
+            let first_ids: HashSet<_> = first.attributed.surface_ids.iter().copied().collect();
+            let mut operands = vec![first];
+            for operand in remaining {
+                let relations = render_relation(operand, active, ctx)?;
+                operands.push(union_scene(relations, ctx)?);
+            }
+            let contributor_ids: HashSet<_> = operands
+                .iter()
+                .flat_map(|operand| operand.attributed.surface_ids.iter().copied())
+                .collect();
+            let fallback = operands.clone();
+            let result = record_boolean(|| ctx.relation.intersection(operands, &ctx.run_keys));
+            let mut result = match result {
+                Ok(result) => result,
+                Err(GeomError::Cancelled) => return Err(GeomError::Cancelled),
+                Err(error) => {
+                    ctx.ordinary.errors.push(format!(
+                        "intersection: {error} — showing un-combined geometry (the boolean was skipped)"
+                    ));
+                    concatenate_scene(fallback)
+                }
+            };
+            if !result.attributed.mesh.is_empty() {
+                let appearance = *first_ids
+                    .iter()
+                    .min()
+                    .expect("non-empty intersection first operand");
+                for surface in &mut result.attributed.surface_ids {
+                    let appearance = if first_ids.contains(surface) {
+                        *surface
+                    } else {
+                        appearance
+                    };
+                    *surface = ctx.generated_id(
+                        appearance,
+                        &contributor_ids,
+                        active,
+                        ContributionKind::IntersectionOperand,
+                    );
+                }
+                result.backside.fill(false);
+            }
+            Ok(result)
+        }
+        _ => Err(GeomError::Invariant("not a boolean".to_string())),
+    }
+}
+
+/// Hashes what [`render_relation`] reads from a subtree. The geometry hash leaves
+/// call sites out so equal shapes share a mesh, but they decide who owns a
+/// surface, so two equal shapes from different calls are different relations.
+fn hash_authored(
+    node: &Node,
+    geometry: &HashMap<*const Node, u64>,
+    out: &mut HashMap<*const Node, u64>,
+) -> u64 {
+    let mut hasher = StableHasher::new();
+    geometry[&std::ptr::from_ref(node)].hash(&mut hasher);
+    match node {
+        Node::Provenance { frame, child } => {
+            frame.hash(&mut hasher);
+            hash_authored(child, geometry, out).hash(&mut hasher);
+        }
+        Node::Background(child)
+        | Node::Highlight(child)
+        | Node::Color { child, .. }
+        | Node::Translate { child, .. }
+        | Node::Rotate { child, .. }
+        | Node::Scale { child, .. }
+        | Node::Mirror { child, .. }
+        | Node::MultMatrix { child, .. } => {
+            hash_authored(child, geometry, out).hash(&mut hasher);
+        }
+        Node::Group(children)
+        | Node::Union(children)
+        | Node::Difference(children)
+        | Node::Intersection(children) => {
+            for child in children {
+                hash_authored(child, geometry, out).hash(&mut hasher);
+            }
+        }
+        _ => {}
+    }
+    let hash = hasher.finish();
+    out.insert(std::ptr::from_ref(node), hash);
+    hash
+}
+
+/// Renders a boolean on its own and adds it to the scene, or takes it from the
+/// cache when an earlier render already made it. An edit then costs only the
+/// booleans it reaches.
+fn render_boolean(
+    node: &Node,
+    active: &ActiveSurface,
+    ctx: &mut DetailedCtx,
+) -> Result<Vec<RelationMesh>, GeomError> {
+    let mut hasher = StableHasher::new();
+    ctx.authored[&std::ptr::from_ref(node)].hash(&mut hasher);
+    active.rgba.map(f32::to_bits).hash(&mut hasher);
+    active.color_explicit.hash(&mut hasher);
+    active.mode.hash(&mut hasher);
+    active.provenance.hash(&mut hasher);
+    ctx.include_backgrounds.hash(&mut hasher);
+    let key = hasher.finish();
+
+    let last_used = ctx.ordinary.cache.touch();
+    let known = ctx.ordinary.cache.relations.get_mut(&key).map(|known| {
+        known.last_used = last_used;
+        known.clone()
+    });
+    let part = match known {
+        Some(part) => {
+            ctx.ordinary.warnings.extend(part.warnings.iter().cloned());
+            ctx.ordinary.errors.extend(part.errors.iter().cloned());
+            part
+        }
+        None => {
+            let (warnings, errors) = (ctx.ordinary.warnings.len(), ctx.ordinary.errors.len());
+            let surfaces = std::mem::take(&mut ctx.surfaces);
+            let patches = std::mem::take(&mut ctx.next_patch_id);
+            let run_keys = std::mem::take(&mut ctx.run_keys);
+            let mesh = combine_children(node, active, ctx);
+            let part = CachedRelation {
+                surfaces: std::mem::replace(&mut ctx.surfaces, surfaces).values,
+                patches: std::mem::replace(&mut ctx.next_patch_id, patches),
+                mesh: mesh?,
+                warnings: ctx.ordinary.warnings[warnings..].to_vec(),
+                errors: ctx.ordinary.errors[errors..].to_vec(),
+                last_used,
+            };
+            ctx.run_keys = run_keys;
+            ctx.ordinary.cache.insert_relation(key, part.clone());
+            part
+        }
+    };
+
+    let surfaces: Vec<_> = part
+        .surfaces
+        .into_iter()
+        .map(|surface| ctx.surfaces.intern(surface))
+        .collect();
+    let mut mesh = part.mesh;
+    for surface in &mut mesh.attributed.surface_ids {
+        *surface = surfaces[surface.0 as usize];
+    }
+    for patch in &mut mesh.attributed.source_face_ids {
+        if *patch != UNCLASSIFIED_PATCH_ID {
+            *patch += ctx.next_patch_id;
+        }
+    }
+    ctx.next_patch_id += part.patches;
+    Ok(vec![mesh])
+}
+
 fn render_relation(
     node: &Node,
     active: &ActiveSurface,
@@ -1666,10 +1951,10 @@ fn render_relation(
             }])
         }
         Node::Group(children) => render_children(children, active, ctx),
-        Node::Union(children) => Ok(vec![union_scene(
-            render_children(children, active, ctx)?,
-            ctx,
-        )?]),
+        Node::Union(_) => render_boolean(node, active, ctx),
+        Node::Difference(_) | Node::Intersection(_) if !is_2d(node) => {
+            render_boolean(node, active, ctx)
+        }
         Node::Translate { v, child } => {
             let mut meshes = render_relation(child, active, ctx)?;
             for mesh in &mut meshes {
@@ -1705,104 +1990,6 @@ fn render_relation(
             }
             Ok(meshes)
         }
-        Node::Difference(children) if !is_2d(node) => {
-            let Some((base_node, tool_nodes)) = children.split_first() else {
-                return Ok(Vec::new());
-            };
-            let base_relations = render_relation(base_node, active, ctx)?;
-            let base = union_scene(base_relations, ctx)?;
-            let base_ids: HashSet<_> = base.attributed.surface_ids.iter().copied().collect();
-            let tools = render_children(tool_nodes, active, ctx)?;
-            let mut contributor_ids = base_ids.clone();
-            contributor_ids.extend(
-                tools
-                    .iter()
-                    .flat_map(|tool| tool.attributed.surface_ids.iter().copied()),
-            );
-            let fallback = base.clone();
-            let result = record_boolean(|| ctx.relation.difference(base, tools, &ctx.run_keys));
-            let mut result = match result {
-                Ok(result) => result,
-                Err(GeomError::Cancelled) => return Err(GeomError::Cancelled),
-                Err(error) => {
-                    ctx.ordinary.errors.push(format!(
-                        "difference: {error} — showing un-combined geometry (the boolean was skipped)"
-                    ));
-                    fallback
-                }
-            };
-            if !result.attributed.mesh.is_empty() {
-                let appearance = *base_ids.iter().min().expect("non-empty difference base");
-                let owner = ctx.generated_id(
-                    appearance,
-                    &contributor_ids,
-                    active,
-                    ContributionKind::DifferenceTool,
-                );
-                for (surface, backside) in result
-                    .attributed
-                    .surface_ids
-                    .iter_mut()
-                    .zip(result.backside.iter_mut())
-                {
-                    if *backside || !base_ids.contains(surface) {
-                        *surface = owner;
-                    }
-                    *backside = false;
-                }
-            }
-            Ok(vec![result])
-        }
-        Node::Intersection(children) if !is_2d(node) => {
-            let Some((first_node, remaining)) = children.split_first() else {
-                return Ok(Vec::new());
-            };
-            let first_relations = render_relation(first_node, active, ctx)?;
-            let first = union_scene(first_relations, ctx)?;
-            let first_ids: HashSet<_> = first.attributed.surface_ids.iter().copied().collect();
-            let mut operands = vec![first];
-            for operand in remaining {
-                let relations = render_relation(operand, active, ctx)?;
-                operands.push(union_scene(relations, ctx)?);
-            }
-            let contributor_ids: HashSet<_> = operands
-                .iter()
-                .flat_map(|operand| operand.attributed.surface_ids.iter().copied())
-                .collect();
-            let fallback = operands.clone();
-            let result = record_boolean(|| ctx.relation.intersection(operands, &ctx.run_keys));
-            let mut result = match result {
-                Ok(result) => result,
-                Err(GeomError::Cancelled) => return Err(GeomError::Cancelled),
-                Err(error) => {
-                    ctx.ordinary.errors.push(format!(
-                        "intersection: {error} — showing un-combined geometry (the boolean was skipped)"
-                    ));
-                    concatenate_scene(fallback)
-                }
-            };
-            if !result.attributed.mesh.is_empty() {
-                let appearance = *first_ids
-                    .iter()
-                    .min()
-                    .expect("non-empty intersection first operand");
-                for surface in &mut result.attributed.surface_ids {
-                    let appearance = if first_ids.contains(surface) {
-                        *surface
-                    } else {
-                        appearance
-                    };
-                    *surface = ctx.generated_id(
-                        appearance,
-                        &contributor_ids,
-                        active,
-                        ContributionKind::IntersectionOperand,
-                    );
-                }
-                result.backside.fill(false);
-            }
-            Ok(vec![result])
-        }
         _ => {
             let mesh = render_node(node, ctx.ordinary)?;
             if mesh.is_empty() {
@@ -1830,9 +2017,12 @@ fn render_structured_with(
     relation: &dyn RelationKernel,
     cache: &mut GeomCache,
     include_backgrounds: bool,
+    measure: bool,
 ) -> Result<(StructuredMesh, super::RenderDiagnostics), GeomError> {
     let mut hashes = HashMap::new();
     hash_all(node, &mut hashes);
+    let mut authored = HashMap::new();
+    hash_authored(node, &hashes, &mut authored);
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let mut ordinary = Ctx {
@@ -1850,6 +2040,7 @@ fn render_structured_with(
         include_backgrounds,
         next_patch_id: 0,
         run_keys: RunKeys::default(),
+        authored,
     };
     #[cfg(feature = "benchmark-profile")]
     let render_started = Instant::now();
@@ -1858,7 +2049,9 @@ fn render_structured_with(
         &ActiveSurface::default(),
         &mut detailed,
     )?);
-    let aggregate = render_node(node, detailed.ordinary)?;
+    let aggregate = measure
+        .then(|| render_node(node, detailed.ordinary))
+        .transpose()?;
     #[cfg(feature = "benchmark-profile")]
     BENCHMARK_PROFILE.with(|profile| {
         profile.borrow_mut().attributed_render_ms =
@@ -1890,8 +2083,15 @@ pub(crate) fn render_structured_rust_cached(
     kernel: &dyn Kernel,
     cache: &mut GeomCache,
 ) -> Result<StructuredMesh, GeomError> {
-    render_structured_with(node, kernel, &RustRelationKernel::new(kernel), cache, false)
-        .map(|result| result.0)
+    render_structured_with(
+        node,
+        kernel,
+        &RustRelationKernel::new(kernel),
+        cache,
+        false,
+        true,
+    )
+    .map(|result| result.0)
 }
 
 #[cfg(feature = "cpp-relation")]
@@ -1901,20 +2101,24 @@ pub(crate) fn render_structured_native_cached(
     kernel: &dyn Kernel,
     cache: &mut GeomCache,
 ) -> Result<StructuredMesh, GeomError> {
-    render_structured_with(node, kernel, &NativeRelationKernel, cache, false).map(|result| result.0)
+    render_structured_with(node, kernel, &NativeRelationKernel, cache, false, true)
+        .map(|result| result.0)
 }
 
+/// Render the authored scene. `measure` also fuses it into one solid, for the
+/// volume, area and counts of the model as a whole.
 pub fn render_structured_cached_diag(
     node: &Node,
     kernel: &dyn Kernel,
     cache: &mut GeomCache,
     include_backgrounds: bool,
+    measure: bool,
 ) -> Result<(StructuredMesh, super::RenderDiagnostics), GeomError> {
     #[cfg(any(feature = "rust-relation", not(feature = "cpp-relation")))]
     let relation = &RustRelationKernel::new(kernel) as &dyn RelationKernel;
     #[cfg(all(feature = "cpp-relation", not(feature = "rust-relation")))]
     let relation = &NativeRelationKernel as &dyn RelationKernel;
-    render_structured_with(node, kernel, relation, cache, include_backgrounds)
+    render_structured_with(node, kernel, relation, cache, include_backgrounds, measure)
 }
 
 #[cfg(test)]
@@ -2118,7 +2322,7 @@ mod tests {
         let aggregate = exact.mesh.clone();
         let structured = partition(
             exact,
-            aggregate,
+            Some(aggregate),
             false,
             vec![SurfaceAttribution {
                 rgba: DEFAULT_COLOR,
@@ -2142,7 +2346,7 @@ mod tests {
             source_face_ids: vec![0],
         };
         let aggregate = exact.mesh.clone();
-        let error = partition(exact, aggregate, false, Vec::new()).unwrap_err();
+        let error = partition(exact, Some(aggregate), false, Vec::new()).unwrap_err();
         assert!(matches!(error, GeomError::Invariant(_)));
     }
 
@@ -2175,6 +2379,71 @@ mod tests {
         assert!(first.attributions.iter().all(|surface| {
             surface.provenance.is_empty() || surface.provenance == vec![frame.clone()]
         }));
+    }
+
+    #[test]
+    fn an_edit_reuses_other_booleans_and_changes_nothing_else() {
+        let drilled = |name: &str, call: u32, depth: f64| {
+            let plate = Node::Cube {
+                size: [4.0, 4.0, 1.0],
+                center: false,
+            };
+            let hole = Node::Translate {
+                v: [1.0, 1.0, 1.0 - depth],
+                child: Box::new(Node::Cube {
+                    size: [1.0, 1.0, 2.0],
+                    center: false,
+                }),
+            };
+            authored(name, call, Node::Difference(vec![plate, hole]))
+        };
+        let model = |depth: f64| {
+            Node::Group(vec![
+                color([1.0, 0.0, 0.0, 1.0], drilled("lid", 1, 0.5)),
+                Node::Translate {
+                    v: [0.0, 0.0, 5.0],
+                    child: Box::new(drilled("base", 2, depth)),
+                },
+                // The lid's shape again, from another module: a part of its own.
+                Node::Translate {
+                    v: [0.0, 0.0, 9.0],
+                    child: Box::new(drilled("spare", 3, 0.5)),
+                },
+            ])
+        };
+        let kernel = crate::RustManifoldKernel::new();
+        let mut warm = GeomCache::new();
+        render_structured_rust_cached(&model(0.25), &kernel, &mut warm).unwrap();
+        assert_eq!(warm.relations.len(), 3);
+        let edited = render_structured_rust_cached(&model(0.75), &kernel, &mut warm).unwrap();
+        assert_eq!(
+            warm.relations.len(),
+            4,
+            "only the edited part was cut again"
+        );
+        let fresh =
+            render_structured_rust_cached(&model(0.75), &kernel, &mut GeomCache::new()).unwrap();
+        assert_eq!(edited, fresh);
+    }
+
+    #[test]
+    fn a_scene_without_measurements_is_the_same_scene() {
+        let node = Node::Group(vec![cube_at(0.0), cube_at(0.5)]);
+        let render = |measure| {
+            render_structured_cached_diag(
+                &node,
+                &crate::RustManifoldKernel::new(),
+                &mut GeomCache::new(),
+                true,
+                measure,
+            )
+            .unwrap()
+            .0
+        };
+        let (measured, quick) = (render(true), render(false));
+        assert!(measured.aggregate.is_some() && quick.aggregate.is_none());
+        assert_eq!(measured.exact, quick.exact);
+        assert_eq!(measured.solid_components, quick.solid_components);
     }
 
     #[test]

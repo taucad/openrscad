@@ -8,8 +8,7 @@ use crate::types::{PolyVert, PolygonsIdx, Rect, K_PRECISION};
 use std::collections::HashMap;
 
 use super::{
-    build_two_d_tree, ccw, determinant2x2, dot2d, safe_normalize_2d, IVec3Out,
-    INVALID, K_BEST,
+    build_two_d_tree, ccw, determinant2x2, dot2d, safe_normalize_2d, IVec3Out, INVALID, K_BEST,
 };
 
 // ---------------------------------------------------------------------------
@@ -548,10 +547,7 @@ impl EarClip {
             if !outside {
                 return Some(f64::INFINITY);
             }
-            let near = Vec2::new(
-                cx.max(r.min.x).min(r.max.x),
-                cy.max(r.min.y).min(r.max.y),
-            );
+            let near = Vec2::new(cx.max(r.min.x).min(r.max.x), cy.max(r.min.y).min(r.max.y));
             Some(Self::delaunay_cost(near - center, scale, eps))
         };
 
@@ -580,10 +576,11 @@ impl EarClip {
         // points, so the depth never passes 64.
         let mut stack = [(0usize, 0usize, 0.0f64); 64];
         let mut depth = 0;
-        let push = |stack: &mut [(usize, usize, f64); 64], depth: &mut usize, n: (usize, usize, f64)| {
-            stack[*depth] = n;
-            *depth += 1;
-        };
+        let push =
+            |stack: &mut [(usize, usize, f64); 64], depth: &mut usize, n: (usize, usize, f64)| {
+                stack[*depth] = n;
+                *depth += 1;
+            };
         let total = collider.points.len();
         if total > 0 {
             if let Some(b) = bound(total / 2) {

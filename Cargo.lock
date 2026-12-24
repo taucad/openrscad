@@ -914,8 +914,6 @@ dependencies = [
 [[package]]
 name = "manifold-rust"
 version = "0.19.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "384dd7f4b2a33567b9b33bf3e28ba157e78c1f767a7f8f363bd6e492f14b307f"
 dependencies = [
  "clipper2-rust",
  "dashu-int",

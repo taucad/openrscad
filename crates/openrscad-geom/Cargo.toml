@@ -27,7 +27,8 @@ parallel = ["manifold-rust/parallel"]
 openrscad-ir = { workspace = true }
 thiserror = { workspace = true }
 # Pure-Rust Manifold CSG kernel — builds on native and wasm32-unknown-unknown.
-manifold-rust = "0.19.10"
+# The published crate with our speed changes; see its README.
+manifold-rust = { path = "../../third_party/manifold-rust" }
 # Robust polygon triangulation with holes (earcut) — for text glyphs / polygons.
 earcutr = { workspace = true }
 # 2D polygon boolean ops (union/difference/intersection) — for 2D CSG,

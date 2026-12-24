@@ -21,12 +21,14 @@ test("custom $fa tightens tessellation (more triangles)", async ({ page }) => {
   test.slow();
   await gotoApp(page);
   // Half-typed code fails to render and leaves the default model's count on show,
-  // so wait for a count that is not that one.
+  // and an empty editor has none, so wait for a count that is neither.
   const first = await triangles(page);
   await waitForRerender(page, () => setEditor(page, "sphere(20);\n"));
   await expect
-    .poll(() => triangles(page), { timeout: 30_000 })
-    .not.toBe(first);
+    .poll(async () => ![0, first].includes(await triangles(page)), {
+      timeout: 30_000,
+    })
+    .toBe(true);
   const before = await triangles(page);
 
   await page.getByRole("button", { name: "Display" }).click();

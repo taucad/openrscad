@@ -6,9 +6,9 @@ Brubaker, under Apache-2.0 (`LICENSE`). `openrscad-geom` uses it for booleans.
 
 ## What we changed
 
-Only speed: every output bit is the published crate's. All changes are in the
-commit that follows the one adding the original source, so `git diff` between
-the two is the patch.
+Only speed: every output bit is the published crate's. The first commit
+to touch this folder holds the original source, so `git diff <that commit> --
+third_party/manifold-rust/src` is the patch.
 
 | File | Change |
 | --- | --- |

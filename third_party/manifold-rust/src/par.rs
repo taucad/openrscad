@@ -22,12 +22,12 @@
 //   boolean_result.rs     `EdgeGroups::new` stable sort of the
 //                         AddNewEdgeVerts edge lists                 10,000 entries
 //   sort.rs               `sort_geometry`: Morton codes, stable sorts,
-//                         vertex/face/halfedge/tangent gathers        100,000
+//                         vertex/face/halfedge/tangent gathers         10,000
 //                         (PAR_THRESHOLD; per-call n is verts, tris
 //                         or 3 * tris)
 //   edge_op_flag_passes.rs edge-flag scans of `collapse_short_edges`,
 //                         `collapse_colinear_edges`, `swap_degenerates`
-//                         (filter; collapses/swaps stay sequential)  100,001 halfedges
+//                         (filter; collapses/swaps stay sequential)   10,000 halfedges
 //                                                                    (FLAG_PAR_THRESHOLD)
 //   edge_op_orbits.rs     `orbit_owners` for `split_pinched_verts` and
 //                         `dedupe_edges` (walks capped at 64 steps,

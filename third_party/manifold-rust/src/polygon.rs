@@ -4,8 +4,10 @@
 // hole key-holing. Must produce identical triangulations to the C++ version.
 
 use crate::linalg::{IVec3, Vec2};
-use crate::types::{Halfedge, PolyVert, Polygons, PolygonsIdx, Rect, SimplePolygonIdx};
-use std::collections::HashMap;
+#[cfg(test)]
+use crate::types::Rect;
+use crate::types::{Halfedge, PolyVert, Polygons, PolygonsIdx, SimplePolygonIdx};
+use rustc_hash::FxHashMap;
 
 #[path = "polygon_earclip.rs"]
 mod polygon_earclip;
@@ -94,6 +96,7 @@ fn build_two_d_tree(points: &mut Vec<PolyVert>) {
 }
 
 /// Query the 2D kd-tree, calling `f` for every point inside rect `r`.
+#[cfg(test)]
 fn query_two_d_tree<F: FnMut(PolyVert)>(points: &[PolyVert], r: Rect, mut f: F) {
     if points.len() <= 8 {
         for p in points {
@@ -234,7 +237,7 @@ impl HalfedgeTriangulation {
 /// recently added unpaired opposite edge, else record as unpaired.
 fn add_halfedge(
     halfedges: &mut Vec<Halfedge>,
-    edge2halfedge: &mut HashMap<(i32, i32), Vec<i32>>,
+    edge2halfedge: &mut FxHashMap<(i32, i32), Vec<i32>>,
     start: i32,
     end: i32,
 ) {
@@ -277,7 +280,7 @@ pub fn triangulate_idx_halfedges(
         halfedges: Vec::new(),
         contour_end: 0,
     };
-    let mut edge2halfedge: HashMap<(i32, i32), Vec<i32>> = HashMap::new();
+    let mut edge2halfedge: FxHashMap<(i32, i32), Vec<i32>> = FxHashMap::default();
 
     // AddContours: store the exterior contour halfedge, opposite the filled
     // contour, so each triangle edge on the boundary pairs against it.

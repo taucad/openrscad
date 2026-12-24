@@ -11,9 +11,10 @@ use crate::linalg::{dot, Vec2};
 use crate::polygon::ccw;
 use crate::types::next_halfedge;
 
-/// Halfedge count from which the edge-flag scans run in parallel, as C++
-/// `FlagStore::run`'s `n > 1e5` (edge_op.cpp:90).
-const FLAG_PAR_THRESHOLD: usize = 100_001;
+/// Halfedge count from which the edge-flag scans run in parallel. Below
+/// C++ `FlagStore::run`'s `n > 1e5` (edge_op.cpp:90): a scan of a few milliseconds
+/// repays the split. The flags are the same at any size.
+const FLAG_PAR_THRESHOLD: usize = 10_000;
 
 /// Collapses edges shorter than epsilon_ when at least one endpoint is new,
 /// repeating the pass until it collapses nothing.

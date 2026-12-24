@@ -8,7 +8,7 @@ use crate::types::{PolyVert, PolygonsIdx, Rect, K_PRECISION};
 use std::collections::HashMap;
 
 use super::{
-    build_two_d_tree, ccw, determinant2x2, dot2d, query_two_d_tree, safe_normalize_2d, IVec3Out,
+    build_two_d_tree, ccw, determinant2x2, dot2d, safe_normalize_2d, IVec3Out,
     INVALID, K_BEST,
 };
 
@@ -74,9 +74,95 @@ impl Ord for EarEntry {
     }
 }
 
+/// A 2D KD-tree over the verts of one ring that forgets them as they are clipped.
+///
+/// Speed only, not in C++, which keeps clipped verts in the tree and tests each
+/// one in every later query. Late ears span much of the polygon, so on a face
+/// with many holes those tests cost more than the rest of the triangulation.
+///
+/// The node covering `points[start..start + len]` is stored at its middle
+/// index, `start + len / 2`, which no other node shares.
 struct IdxCollider {
     points: Vec<PolyVert>,
     itr: Vec<usize>, // itr[i] = polygon vert index for points[i].idx
+    /// Bounding box of each node's points.
+    boxes: Vec<Rect>,
+    /// Verts of each node not yet removed.
+    live: Vec<u32>,
+    /// `slot[v - slot_base]` is the index in `points` of polygon vert `v`.
+    slot: Vec<u32>,
+    slot_base: usize,
+}
+
+/// Points a leaf holds at most, as in `build_two_d_tree`.
+const LEAF: usize = 8;
+
+impl IdxCollider {
+    fn new(mut points: Vec<PolyVert>, itr: Vec<usize>) -> Self {
+        build_two_d_tree(&mut points);
+        let slot_base = itr.iter().copied().min().unwrap_or(0);
+        let slot_end = itr.iter().copied().max().map_or(0, |v| v + 1);
+        let mut slot = vec![0; slot_end - slot_base];
+        for (i, point) in points.iter().enumerate() {
+            slot[itr[point.idx as usize] - slot_base] = i as u32;
+        }
+        let mut tree = IdxCollider {
+            boxes: vec![Rect::new(); points.len()],
+            live: vec![0; points.len()],
+            points,
+            itr,
+            slot,
+            slot_base,
+        };
+        tree.restore();
+        tree
+    }
+
+    /// Put every vert back.
+    fn restore(&mut self) {
+        if !self.points.is_empty() {
+            self.fill(0, self.points.len());
+        }
+    }
+
+    fn fill(&mut self, start: usize, len: usize) -> Rect {
+        let mid = start + len / 2;
+        let mut bounds = Rect::new();
+        if len <= LEAF {
+            for point in &self.points[start..start + len] {
+                bounds.union_point(point.pos);
+            }
+        } else {
+            bounds.union_point(self.points[mid].pos);
+            for (s, l) in [(start, len / 2), (mid + 1, len - len / 2 - 1)] {
+                let child = self.fill(s, l);
+                bounds.union_point(child.min);
+                bounds.union_point(child.max);
+            }
+        }
+        self.boxes[mid] = bounds;
+        self.live[mid] = len as u32;
+        bounds
+    }
+
+    /// Forget polygon vert `v`, which must not have been removed already.
+    fn remove(&mut self, v: usize) {
+        let at = self.slot[v - self.slot_base] as usize;
+        let (mut start, mut len) = (0, self.points.len());
+        loop {
+            let mid = start + len / 2;
+            self.live[mid] -= 1;
+            if len <= LEAF || at == mid {
+                return;
+            }
+            if at < mid {
+                len /= 2;
+            } else {
+                len -= len / 2 + 1;
+                start = mid + 1;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,8 +520,46 @@ impl EarClip {
         let rid = self.polygon[right].mesh_idx;
         let mid_id = self.polygon[v].mesh_idx;
 
+        // A vert farther than epsilon outside one side of the ear costs exactly
+        // its Delaunay term, which falls with distance from `center`. So a node
+        // wholly outside one side can be skipped once its nearest point could
+        // not beat the cost found so far. Both bounds are the verts' own
+        // expressions at a corner of the node's box, and each floating-point
+        // step in them is monotone, so they hold as computed and the maximum
+        // found is the one a visit to every vert would find. A NaN skips nothing.
+        let sides = [
+            (self.polygon[v].pos, self.polygon[v].right_dir),
+            (self.polygon[left].pos, self.polygon[left].right_dir),
+            (self.polygon[right].pos, open_side),
+        ];
+        let eps = self.epsilon;
+        // What the node at `mid` could cost at most, or `None` if it is out of
+        // reach or empty.
+        let bound = |mid: usize| -> Option<f64> {
+            let r = &collider.boxes[mid];
+            if collider.live[mid] == 0 || !r.does_overlap(&ear_box) {
+                return None;
+            }
+            let outside = sides.iter().any(|&(base, unit)| {
+                let y = if unit.x >= 0.0 { r.max.y } else { r.min.y };
+                let x = if unit.y >= 0.0 { r.min.x } else { r.max.x };
+                determinant2x2(unit, Vec2::new(x, y) - base) < -eps
+            });
+            if !outside {
+                return Some(f64::INFINITY);
+            }
+            let near = Vec2::new(
+                cx.max(r.min.x).min(r.max.x),
+                cy.max(r.min.y).min(r.max.y),
+            );
+            Some(Self::delaunay_cost(near - center, scale, eps))
+        };
+
         let mut tc = total_cost;
-        query_two_d_tree(&collider.points, ear_box, |point| {
+        let visit = |tc: &mut f64, point: &PolyVert| {
+            if !ear_box.contains_point(point.pos) {
+                return;
+            }
             let test = collider.itr[point.idx as usize];
             if !self.clipped(test)
                 && self.polygon[test].mesh_idx != mid_id
@@ -443,15 +567,62 @@ impl EarClip {
                 && self.polygon[test].mesh_idx != rid
             {
                 let mut cost = self.vert_cost(v, test, open_side);
-                if cost < -self.epsilon {
-                    cost =
-                        Self::delaunay_cost(self.polygon[test].pos - center, scale, self.epsilon);
+                if cost < -eps {
+                    cost = Self::delaunay_cost(self.polygon[test].pos - center, scale, eps);
                 }
-                if cost > tc {
-                    tc = cost;
+                if cost > *tc {
+                    *tc = cost;
                 }
             }
-        });
+        };
+
+        // Each level leaves at most one node waiting, and a level halves the
+        // points, so the depth never passes 64.
+        let mut stack = [(0usize, 0usize, 0.0f64); 64];
+        let mut depth = 0;
+        let push = |stack: &mut [(usize, usize, f64); 64], depth: &mut usize, n: (usize, usize, f64)| {
+            stack[*depth] = n;
+            *depth += 1;
+        };
+        let total = collider.points.len();
+        if total > 0 {
+            if let Some(b) = bound(total / 2) {
+                push(&mut stack, &mut depth, (0, total, b));
+            }
+        }
+        while depth > 0 {
+            depth -= 1;
+            let (start, len, most) = stack[depth];
+            if most <= tc {
+                continue;
+            }
+            if len <= LEAF {
+                for point in &collider.points[start..start + len] {
+                    visit(&mut tc, point);
+                }
+                continue;
+            }
+            let mid = start + len / 2;
+            visit(&mut tc, &collider.points[mid]);
+            let near = (start, len / 2);
+            let far = (mid + 1, len - len / 2 - 1);
+            let (a, b) = (bound(near.0 + near.1 / 2), bound(far.0 + far.1 / 2));
+            // The more promising child is popped first.
+            match (a, b) {
+                (Some(a), Some(b)) if a > b => {
+                    push(&mut stack, &mut depth, (far.0, far.1, b));
+                    push(&mut stack, &mut depth, (near.0, near.1, a));
+                }
+                (a, b) => {
+                    if let Some(a) = a {
+                        push(&mut stack, &mut depth, (near.0, near.1, a));
+                    }
+                    if let Some(b) = b {
+                        push(&mut stack, &mut depth, (far.0, far.1, b));
+                    }
+                }
+            }
+        }
         tc
     }
 
@@ -637,10 +808,7 @@ impl EarClip {
     fn vert_collider(&self, start: usize) -> IdxCollider {
         let verts = match self.loop_verts(start) {
             None => {
-                return IdxCollider {
-                    points: Vec::new(),
-                    itr: Vec::new(),
-                }
+                return IdxCollider::new(Vec::new(), Vec::new());
             }
             Some(v) => v,
         };
@@ -655,13 +823,12 @@ impl EarClip {
             itr.push(v);
         }
 
-        build_two_d_tree(&mut points);
-        IdxCollider { points, itr }
+        IdxCollider::new(points, itr)
     }
 
     /// Main ear-clipping loop for a simple polygon.
     fn triangulate_poly(&mut self, start: usize) {
-        let collider = self.vert_collider(start);
+        let mut collider = self.vert_collider(start);
         if collider.itr.is_empty() {
             return;
         }
@@ -682,6 +849,9 @@ impl EarClip {
 
         let mut last_v = *verts.last().unwrap();
 
+        // Relinking around a vert that is already clipped, which only the
+        // fallback can do, may bring clipped verts back. The tree then keeps all.
+        let mut forget = true;
         while num_tri > 0 {
             // Pop the cheapest valid ear
             let ear = loop {
@@ -699,6 +869,14 @@ impl EarClip {
                 }
             };
 
+            if forget {
+                if self.clipped(ear) {
+                    collider.restore();
+                    forget = false;
+                } else {
+                    collider.remove(ear);
+                }
+            }
             self.clip_ear(ear);
             num_tri -= 1;
 

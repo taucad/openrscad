@@ -4,8 +4,6 @@
 // src/impl.cpp (SetNormalsAndCoplanar, CalculateVertNormals), and the
 // GetAxisAlignedProjection utility from src/shared.h.
 
-use std::collections::BTreeMap;
-
 use crate::impl_mesh::ManifoldImpl;
 use crate::linalg::{cross, dot, length2, lerp3, normalize, Vec2, Vec3};
 use crate::math;
@@ -375,24 +373,41 @@ pub fn get_barycentric(v: Vec3, tri_pos: [Vec3; 3], tolerance: f64) -> Vec3 {
 ///
 /// Mirrors `AssembleHalfedges` in `src/face_op.cpp`.
 pub fn assemble_halfedges(halfedges: &[Halfedge], start_halfedge_idx: i32) -> Vec<Vec<i32>> {
-    // Build multimap: start_vert → local edge index
-    let mut vert_edge: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
-    for (i, he) in halfedges.iter().enumerate() {
-        vert_edge.entry(he.start_vert).or_default().push(i);
+    // C++ uses a multimap from start vert to edge. This is the same map as a
+    // sorted list: `order` holds the edges by start vert, equal ones in input
+    // order, and each vert's group is taken from the front, as C++ does.
+    let mut order: Vec<u32> = (0..halfedges.len() as u32).collect();
+    let start_of = |edge: u32| halfedges[edge as usize].start_vert;
+    order.sort_by_key(|&edge| start_of(edge));
+    let mut verts: Vec<i32> = Vec::with_capacity(order.len());
+    // For each vert, where its edges not yet taken begin and end in `order`.
+    let mut left: Vec<(u32, u32)> = Vec::with_capacity(order.len());
+    for (i, &edge) in order.iter().enumerate() {
+        if verts.last() != Some(&start_of(edge)) {
+            verts.push(start_of(edge));
+            left.push((i as u32, i as u32));
+        }
+        if let Some(group) = left.last_mut() {
+            group.1 = i as u32 + 1;
+        }
     }
 
     let mut polys: Vec<Vec<i32>> = Vec::new();
     let mut start_edge: usize = 0;
     let mut this_edge: usize = start_edge;
+    // Groups before this one are empty, and stay so.
+    let mut first = 0;
 
     loop {
         if this_edge == start_edge {
             // Find next unvisited edge
-            if vert_edge.is_empty() {
+            while first < left.len() && left[first].0 == left[first].1 {
+                first += 1;
+            }
+            if first == left.len() {
                 break;
             }
-            let (&_vert, edges) = vert_edge.iter().next().unwrap();
-            start_edge = edges[0];
+            start_edge = order[left[first].0 as usize] as usize;
             this_edge = start_edge;
             polys.push(Vec::new());
         }
@@ -401,13 +416,14 @@ pub fn assemble_halfedges(halfedges: &[Halfedge], start_halfedge_idx: i32) -> Ve
             .unwrap()
             .push(start_halfedge_idx + this_edge as i32);
         let end_vert = halfedges[this_edge].end_vert;
-        let edges = vert_edge.get_mut(&end_vert).expect("non-manifold edge");
-        // Remove the first occurrence
-        let pos = 0; // take first available
-        this_edge = edges.remove(pos);
-        if edges.is_empty() {
-            vert_edge.remove(&end_vert);
-        }
+        let group = verts
+            .binary_search(&end_vert)
+            .ok()
+            .map(|g| &mut left[g])
+            .filter(|group| group.0 < group.1)
+            .expect("non-manifold edge");
+        this_edge = order[group.0 as usize] as usize;
+        group.0 += 1;
     }
     polys
 }

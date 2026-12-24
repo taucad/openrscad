@@ -171,23 +171,37 @@ pub fn face2tri_ct(
     let face_normal_ref = &mesh.face_normal;
     let vert_pos_ref = &mesh.vert_pos;
     let epsilon = mesh.epsilon;
-    let general: Vec<Option<HalfedgeTriangulation>> =
-        match crate::par::maybe_par_map_ct(num_faces, 512, token, |face| {
-            let num_edge = (face_edge[face + 1] - face_edge[face]) as usize;
-            if num_edge <= 4 {
-                return None;
-            }
-            let first_edge = face_edge[face] as usize;
-            let last_edge = face_edge[face + 1] as usize;
-            let projection = get_axis_aligned_projection(face_normal_ref[face]);
-            let polys_loops =
-                assemble_halfedges(&face_halfedge[first_edge..last_edge], first_edge as i32);
-            let polys = project_polygons(&polys_loops, &face_halfedge, vert_pos_ref, &projection);
-            Some(triangulate_idx_halfedges(&polys, epsilon, allow_convex))
-        }) {
-            Some(general) => general,
-            None => return false,
-        };
+    let edges_of = |face: usize| (face_edge[face + 1] - face_edge[face]) as usize;
+    let triangulate_face = |face: usize| {
+        let first_edge = face_edge[face] as usize;
+        let last_edge = face_edge[face + 1] as usize;
+        let projection = get_axis_aligned_projection(face_normal_ref[face]);
+        let polys_loops =
+            assemble_halfedges(&face_halfedge[first_edge..last_edge], first_edge as i32);
+        let polys = project_polygons(&polys_loops, &face_halfedge, vert_pos_ref, &projection);
+        triangulate_idx_halfedges(&polys, epsilon, allow_convex)
+    };
+    // A face cut by many others can hold most of the edges, and such faces tend
+    // to be neighbours: the sides of one large part. Dividing the faces by
+    // number would leave them all to one thread, so each is its own task first.
+    const LARGE_FACE: usize = 256;
+    let large: Vec<usize> = (0..num_faces)
+        .filter(|&face| edges_of(face) >= LARGE_FACE)
+        .collect();
+    let Some(large_done) =
+        crate::par::maybe_par_map_ct(large.len(), 2, token, |i| triangulate_face(large[i]))
+    else {
+        return false;
+    };
+    let Some(mut general) = crate::par::maybe_par_map_ct(num_faces, 512, token, |face| {
+        let num_edge = edges_of(face);
+        (num_edge > 4 && num_edge < LARGE_FACE).then(|| triangulate_face(face))
+    }) else {
+        return false;
+    };
+    for (face, triangulation) in large.into_iter().zip(large_done) {
+        general[face] = Some(triangulation);
+    }
 
     let mut tri_offset = vec![0usize; face_edge.len()];
     for (face, triangulation) in general.iter().enumerate() {

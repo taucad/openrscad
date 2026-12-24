@@ -25,6 +25,7 @@
 // Cancellation (`CancelToken`) and progress (`ProgressReporter`) are both
 // threaded down to every pairwise boolean; see `evaluate_with_token_and_progress`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -92,6 +93,27 @@ impl CsgLeafNode {
             // ManifoldImpl::transform returns the transformed mesh (it is not
             // in-place) — discarding its return value silently drops the lazy
             // transform.
+            self.p_impl.transform(&self.transform)
+        }
+    }
+
+    /// [`get_impl`](Self::get_impl) without copying a mesh that needs no
+    /// transform. A Boolean only reads its operands, and copying a large one
+    /// costs a noticeable part of a small cut.
+    fn borrow_impl(&self) -> Cow<'_, ManifoldImpl> {
+        if self.transform == Mat3x4::identity() {
+            Cow::Borrowed(&self.p_impl)
+        } else {
+            Cow::Owned(self.p_impl.transform(&self.transform))
+        }
+    }
+
+    /// [`get_impl`](Self::get_impl) for a leaf that is no longer needed: takes
+    /// the mesh out when nothing else holds it.
+    fn into_impl(self) -> ManifoldImpl {
+        if self.transform == Mat3x4::identity() {
+            Arc::unwrap_or_clone(self.p_impl)
+        } else {
             self.p_impl.transform(&self.transform)
         }
     }
@@ -222,7 +244,7 @@ impl CsgNode {
         progress: Option<&ProgressReporter>,
     ) -> ManifoldImpl {
         let leaf = self.to_leaf_node(Mat3x4::identity(), token, progress);
-        leaf.get_impl()
+        leaf.into_impl()
     }
 
     /// Internal: convert this node to a CsgLeafNode, applying the given parent transform.
@@ -415,8 +437,8 @@ fn simple_boolean(
     if is_cancelled(token) {
         return CsgLeafNode::cancelled();
     }
-    let impl_a = a.get_impl();
-    let impl_b = b.get_impl();
+    let impl_a = a.borrow_impl();
+    let impl_b = b.borrow_impl();
     // Engine selection: CSG evaluation honors the process-global default
     // (types::BooleanConfig). With the default (Exact) this call resolves to
     // boolean3::boolean_with_token — behavior byte-identical to before the

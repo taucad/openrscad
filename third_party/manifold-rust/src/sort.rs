@@ -13,10 +13,10 @@ use crate::types::{reindex, Box as BBox};
 
 const K_NO_CODE: u32 = 0xFFFF_FFFFu32;
 
-/// Element count from which the passes below run in parallel; above C++'s
-/// `kSeqThreshold` (1e4), as they are cheap per element. Each is a per-element
+/// Element count from which the passes below run in parallel; C++'s
+/// `kSeqThreshold`. Each is a per-element
 /// map or update or a stable integer-key sort, so the result is sequential's.
-const PAR_THRESHOLD: usize = 100_000;
+const PAR_THRESHOLD: usize = 10_000;
 
 /// Spread the low 10 bits of v into bits 0,3,6,9,...,27 (every 3rd bit).
 /// This is the inverse of the interleaving needed for a 3D Morton code.

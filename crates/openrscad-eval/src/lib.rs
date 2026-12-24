@@ -181,7 +181,7 @@ fn join_dir(dir: &str, path: &str) -> String {
 }
 
 use std::cell::{OnceCell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 type ScopeRef = Rc<RefCell<Scope>>;
 
@@ -220,6 +220,8 @@ struct Scope {
     vars: FastMap<String, Value>,
     funcs: FastMap<String, Rc<FnClosure>>,
     modules: FastMap<String, Rc<ModClosure>>,
+    /// Already listed in [`Interp::captured`].
+    is_captured: bool,
 }
 
 /// The output of evaluating a program.
@@ -315,6 +317,21 @@ struct Interp<'a> {
     /// re-runs its assignment phase, and OpenSCAD would warn each time; OpenRSCAD's
     /// warnings back editor squiggles, so we emit once per (name + source span).
     warned: HashSet<(String, usize)>,
+    /// Every scope some closure holds. A definition sits in the scope it captures, so the
+    /// two keep each other alive and reference counts alone never free them.
+    captured: Vec<Weak<RefCell<Scope>>>,
+}
+
+/// Empty the captured scopes, which breaks those cycles however evaluation ended.
+impl Drop for Interp<'_> {
+    fn drop(&mut self) {
+        for scope in std::mem::take(&mut self.captured) {
+            if let Some(scope) = scope.upgrade() {
+                let contents = scope.try_borrow_mut().map(|mut s| std::mem::take(&mut *s));
+                drop(contents);
+            }
+        }
+    }
 }
 
 /// Evaluate a parsed program into a CSG tree plus console output (no file
@@ -479,6 +496,7 @@ fn eval_program_impl(
         source_ids: FastMap::default(),
         overrides: overrides.iter().cloned().collect(),
         warned: HashSet::new(),
+        captured: Vec::new(),
     };
 
     let nodes = interp.eval_stmts(prog)?;
@@ -493,9 +511,9 @@ fn eval_program_impl(
     };
     Ok(EvalOutput {
         node,
-        source_keys: interp.source_keys,
-        echoes: interp.echoes,
-        warnings: interp.warnings,
+        source_keys: std::mem::take(&mut interp.source_keys),
+        echoes: std::mem::take(&mut interp.echoes),
+        warnings: std::mem::take(&mut interp.warnings),
         asserts_run: interp.asserts_run,
         viewport,
     })
@@ -559,6 +577,18 @@ impl Interp<'_> {
     fn push_scope(&mut self) {
         self.scopes.push(Rc::new(RefCell::new(Scope::default())));
         self.specials.push(FastMap::default());
+    }
+
+    /// The scope chain for a closure to hold, noted so that it can be freed at the end.
+    fn capture_scopes(&mut self) -> Vec<ScopeRef> {
+        // A scope is only ever pushed onto one chain, so what encloses a noted scope is noted too.
+        for scope in self.scopes.iter().rev() {
+            if std::mem::replace(&mut scope.borrow_mut().is_captured, true) {
+                break;
+            }
+            self.captured.push(Rc::downgrade(scope));
+        }
+        self.scopes.clone()
     }
 
     fn pop_scope(&mut self) {
@@ -781,7 +811,7 @@ impl Interp<'_> {
         for s in stmts {
             match &s.node {
                 Stmt::FunctionDef { name, params, body } => {
-                    let env = self.scopes.clone();
+                    let env = self.capture_scopes();
                     self.scopes.last().unwrap().borrow_mut().funcs.insert(
                         name.clone(),
                         Rc::new(FnClosure {
@@ -794,7 +824,7 @@ impl Interp<'_> {
                     );
                 }
                 Stmt::ModuleDef { name, params, body } => {
-                    let env = self.scopes.clone();
+                    let env = self.capture_scopes();
                     let definition_site = self.detailed_provenance.then(|| self.source_span(s));
                     self.scopes.last().unwrap().borrow_mut().modules.insert(
                         name.clone(),
@@ -2197,7 +2227,7 @@ impl Interp<'_> {
             Expr::FunctionLiteral { params, body } => Ok(Value::Function(Rc::new(FnClosure {
                 params: params.clone(),
                 body: (**body).clone(),
-                env: self.scopes.clone(),
+                env: self.capture_scopes(),
                 name: None,
                 chunk: OnceCell::new(),
             }))),

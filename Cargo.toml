@@ -12,6 +12,8 @@ members = [
     "crates/openrscad-lsp",
     "xtask",
 ]
+# Someone else's source, kept as they wrote it: not ours to lint or test.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.11.0-beta.6"

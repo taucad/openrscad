@@ -1,0 +1,31 @@
+[package]
+name = "manifold-rust"
+version = "0.19.10"
+edition = "2021"
+rust-version = "1.77"
+authors = ["Lars Brubaker <larsbrubaker@matterhackers.com>"]
+description = "Pure Rust port of the Manifold 3D geometry library, with OpenRSCAD's changes"
+license = "Apache-2.0"
+repository = "https://github.com/larsbrubaker/manifold-rust"
+publish = false
+
+[lib]
+name = "manifold_rust"
+path = "src/lib.rs"
+# The published crate leaves out the test data; see README.md.
+test = false
+doctest = false
+
+[features]
+parallel = ["dep:rayon"]
+
+[dependencies]
+clipper2-rust = "2.0.0"
+dashu-int = { version = "0.5.1", default-features = false, features = ["std", "num-traits"] }
+dashu-ratio = { version = "0.5.1", default-features = false, features = ["std", "num-traits"] }
+num-traits = "0.2"
+rayon = { version = "1.10", optional = true }
+rustc-hash = "2.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

@@ -131,7 +131,7 @@ pub(crate) mod rust_manifold {
         check(man)
     }
 
-    pub(super) fn from_manifold(man: &Manifold) -> Mesh {
+    pub(crate) fn from_manifold(man: &Manifold) -> Mesh {
         let mesh = man.get_mesh_gl64(-1);
         let num_prop = (mesh.num_prop as usize).max(3);
         let verts = mesh

@@ -1051,7 +1051,8 @@ fn lower_projections(node: &Node, ctx: &mut Ctx) -> Result<Node, GeomError> {
     let lower = |c: &Node, ctx: &mut Ctx| lower_projections(c, ctx).map(Box::new);
     Ok(match node {
         Projection { cut, child } => {
-            let mesh = render_node(child, ctx)?;
+            // Overlapping walls of a preview would become outlines of their own.
+            let mesh = with_exact(ctx, |ctx| render_node(child, ctx))?;
             let contours = if *cut {
                 shape2d::slice_z0(&mesh)
             } else {
@@ -1256,20 +1257,29 @@ fn render_uncached(node: &Node, ctx: &mut Ctx) -> Result<Mesh, GeomError> {
             scale,
             slices,
             child,
-        } => extrude_csg(
-            child,
-            &|cs| shape2d::linear_extrude(cs, *height, *center, *twist, *scale, *slices),
-            ctx,
-        ),
+        } => {
+            let extrude = |cs: &[shape2d::Contour]| {
+                shape2d::linear_extrude(cs, *height, *center, *twist, *scale, *slices)
+            };
+            match extrude_csg(child, &extrude, ctx) {
+                // An outline that touches or crosses itself, as gear teeth can,
+                // is no solid by itself. Combined in 2D it still has a shape.
+                Err(GeomError::Kernel(_)) => Ok(extrude(&render2d_lowered(child, ctx)?)),
+                made => made,
+            }
+        }
         Node::RotateExtrude {
             angle,
             frags,
             child,
-        } => extrude_csg(
-            child,
-            &|cs| shape2d::rotate_extrude(cs, *angle, *frags),
-            ctx,
-        ),
+        } => {
+            // The profile is combined in 2D first: a child may cross the axis
+            // where the whole does not, and the widest point of the whole sets
+            // the number of steps.
+            let contours = render2d_lowered(child, ctx)?;
+            // A corner on the axis goes round to itself: one point, and no triangles there.
+            Ok(shape2d::rotate_extrude(&contours, *angle, *frags).welded(1e-7))
+        }
         Node::Projection { cut, child } => {
             // Contour extraction assumes clean geometry; a preview-concatenated
             // child (overlapping internal walls) would spawn spurious contours,
@@ -2382,6 +2392,63 @@ mod tests {
         let rel = (m.volume() - expected).abs() / expected;
         assert!(rel < 0.01, "torus vol off by {rel}: {}", m.volume());
         assert!(m.signed_volume() > 0.0);
+    }
+
+    #[test]
+    fn rotate_extrude_shares_the_corners_on_the_axis() {
+        let frags = FragmentSpec {
+            fn_: 24.0,
+            fa: 12.0,
+            fs: 2.0,
+        };
+        let square = |x: f64| Node::Translate {
+            v: [x, 0.0, 0.0],
+            child: Box::new(Node::Square {
+                size: [1.0, 1.0],
+                center: false,
+            }),
+        };
+        let mesh = render(&Node::RotateExtrude {
+            angle: 360.0,
+            frags,
+            child: Box::new(Node::Union(vec![square(0.0), square(2.0)])),
+        })
+        .unwrap();
+        for t in &mesh.tris {
+            let [a, b, c] = t.map(|i| mesh.verts[i as usize]);
+            assert!(a != b && b != c && c != a, "{a:?} {b:?} {c:?}");
+        }
+    }
+
+    #[test]
+    fn preview_projects_the_whole_and_not_its_parts() {
+        let cube = |v: [f64; 3]| Node::Translate {
+            v,
+            child: Box::new(Node::Cube {
+                size: [4.0; 3],
+                center: true,
+            }),
+        };
+        let node = Node::RotateExtrude {
+            angle: 360.0,
+            frags: FragmentSpec {
+                fn_: 24.0,
+                fa: 12.0,
+                fs: 2.0,
+            },
+            child: Box::new(Node::Projection {
+                cut: true,
+                child: Box::new(Node::Union(vec![
+                    cube([10.0, 0.0, 0.0]),
+                    cube([12.0, 1.0, 0.0]),
+                ])),
+            }),
+        };
+        let exact = render(&node).unwrap().volume();
+        let (preview, _) =
+            render_preview_cached_diag(&node, &RustManifoldKernel::new(), &mut GeomCache::new())
+                .unwrap();
+        assert!((preview.volume() - exact).abs() < 1e-6 * exact);
     }
 
     #[test]

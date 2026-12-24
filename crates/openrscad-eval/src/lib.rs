@@ -302,6 +302,12 @@ struct Interp<'a> {
     cur_dir: String,
     /// Files currently being loaded, for include/use cycle detection.
     loading: HashSet<String>,
+    /// Scopes that `use` a file which is still loading, because the two use each
+    /// other. They get its definitions when it is done.
+    waiting: Vec<(String, ScopeRef)>,
+    /// Whether the module call just evaluated takes a place among the operands
+    /// of `difference()` and the like even when it made nothing.
+    takes_place: bool,
     source_keys: Vec<String>,
     source_ids: FastMap<String, SourceId>,
     /// Customizer / `-D` overrides: these replace matching *top-level*
@@ -427,10 +433,6 @@ fn eval_program_impl(
     detailed_provenance: bool,
     preview: bool,
 ) -> EResult<EvalOutput> {
-    let mut base = Scope::default();
-    base.vars
-        .insert("PI".into(), Value::Number(std::f64::consts::PI));
-
     // `$` special variables live in the dynamic frame stack.
     let mut globals = FastMap::default();
     globals.insert("$fn".to_string(), Value::Number(0.0));
@@ -467,7 +469,7 @@ fn eval_program_impl(
     }
 
     let mut interp = Interp {
-        scopes: vec![Rc::new(RefCell::new(base))],
+        scopes: vec![constants()],
         specials: vec![globals],
         echoes: Vec::new(),
         warnings: Vec::new(),
@@ -484,6 +486,8 @@ fn eval_program_impl(
         resolver,
         cur_dir: base_dir.to_string(),
         loading: HashSet::new(),
+        waiting: Vec::new(),
+        takes_place: false,
         source_keys: if detailed_provenance {
             vec!["<main>".to_string()]
         } else {
@@ -513,6 +517,44 @@ fn eval_program_impl(
         asserts_run: interp.asserts_run,
         viewport,
     })
+}
+
+/// Everything after the first operand is taken away in one go, so the parts of a
+/// loop go in directly instead of being joined first.
+fn difference(operands: Vec<Node>) -> Node {
+    let mut parts = Vec::with_capacity(operands.len());
+    for operand in operands {
+        match operand {
+            Node::Group(children) if !parts.is_empty() => parts.extend(children),
+            other => parts.push(other),
+        }
+    }
+    Node::Difference(parts)
+}
+
+/// Whether a node is a `%` child, which is drawn as a ghost and never combined.
+fn is_background(node: &Node) -> bool {
+    match node {
+        Node::Provenance { child, .. } => is_background(child),
+        Node::Background(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a variable is found through the calls that led here, not through the
+/// blocks around it. `$children` is not, despite its name: in a block handed to
+/// another module it still counts the children of the module it is written in.
+fn is_special(name: &str) -> bool {
+    name.starts_with('$') && name != "$children"
+}
+
+/// A scope that holds only what every file starts with.
+fn constants() -> ScopeRef {
+    let mut scope = Scope::default();
+    scope
+        .vars
+        .insert("PI".into(), Value::Number(std::f64::consts::PI));
+    Rc::new(RefCell::new(scope))
 }
 
 impl Interp<'_> {
@@ -555,7 +597,7 @@ impl Interp<'_> {
     }
 
     fn set_var(&mut self, name: &str, val: Value) {
-        if name.starts_with('$') {
+        if is_special(name) {
             self.specials
                 .last_mut()
                 .unwrap()
@@ -571,7 +613,7 @@ impl Interp<'_> {
     }
 
     fn lookup_var(&self, name: &str) -> Value {
-        if name.starts_with('$') {
+        if is_special(name) {
             for frame in self.specials.iter().rev() {
                 if let Some(v) = frame.get(name) {
                     return v.clone();
@@ -662,6 +704,77 @@ impl Interp<'_> {
     }
 
     fn eval_stmts(&mut self, stmts: &[Spanned<Stmt>]) -> EResult<Vec<Node>> {
+        self.eval_each(stmts, Self::eval_geom)
+    }
+
+    /// Evaluate the children of a module that treats them differently by place,
+    /// as `difference()` does: one node per statement. A loop, a condition or a
+    /// `let()` is one operand however much it makes, and one that makes nothing
+    /// still takes its place, as [`Node::Empty`].
+    fn eval_operands(&mut self, children: &[Spanned<Stmt>]) -> EResult<Vec<Node>> {
+        self.push_scope();
+        let r = self.eval_each(children, Self::eval_operand);
+        self.pop_scope();
+        r
+    }
+
+    fn eval_operand(&mut self, stmt: &Stmt) -> EResult<Vec<Node>> {
+        // Bare braces are transparent.
+        if let Stmt::Block(stmts) = stmt {
+            return self.eval_operands(stmts);
+        }
+        let (nodes, takes_place) = self.eval_place(stmt)?;
+        let node = Node::group(nodes);
+        Ok(match (takes_place, node) {
+            (false, Node::Empty) => Vec::new(),
+            // A `%` further down hides what it is on, not the place.
+            (true, node) if is_background(&node) => vec![Node::Group(vec![node])],
+            (_, node) => vec![node],
+        })
+    }
+
+    /// What a statement makes, and whether it is an operand even when that is nothing.
+    fn eval_place(&mut self, stmt: &Stmt) -> EResult<(Vec<Node>, bool)> {
+        Ok(match stmt {
+            Stmt::If { cond, then, els } => {
+                let holds = self.eval_expr(cond)?.truthy();
+                (
+                    self.eval_branch(holds, then, els)?,
+                    holds || !els.is_empty(),
+                )
+            }
+            Stmt::For { .. } | Stmt::Let { .. } => (self.eval_geom(stmt)?, true),
+            _ => {
+                self.takes_place = false;
+                let nodes = self.eval_geom(stmt)?;
+                (nodes, self.takes_place)
+            }
+        })
+    }
+
+    /// `difference()` or `intersection()` of its children.
+    fn b_boolean(
+        &mut self,
+        children: &[Spanned<Stmt>],
+        combine: fn(Vec<Node>) -> Node,
+    ) -> EResult<Node> {
+        // A `%` child is only shown, so it is no operand.
+        let (shown, operands): (Vec<Node>, Vec<Node>) = self
+            .eval_operands(children)?
+            .into_iter()
+            .partition(is_background);
+        let result = combine(operands);
+        if shown.is_empty() {
+            return Ok(result);
+        }
+        Ok(Node::Group(std::iter::once(result).chain(shown).collect()))
+    }
+
+    fn eval_each(
+        &mut self,
+        stmts: &[Spanned<Stmt>],
+        eval: fn(&mut Self, &Stmt) -> EResult<Vec<Node>>,
+    ) -> EResult<Vec<Node>> {
         // Splice `include`d files in first (only when present, to avoid cloning).
         let expanded;
         let effective: &[Spanned<Stmt>] =
@@ -690,7 +803,7 @@ impl Interp<'_> {
                     let source_saved = self.cur_source_span.take();
                     self.cur_span = sp.clone();
                     self.cur_source_span = self.detailed_provenance.then(|| self.source_span(s));
-                    let r = self.eval_geom(&s.node);
+                    let r = eval(self, &s.node);
                     self.cur_span = saved;
                     self.cur_source_span = source_saved;
                     out.extend(r.map_err(|e| e.or_span(sp))?);
@@ -852,7 +965,10 @@ impl Interp<'_> {
             return Ok(());
         };
         if !self.loading.insert(lf.key.clone()) {
-            return Ok(()); // cycle
+            if let Some(scope) = self.scopes.last() {
+                self.waiting.push((lf.key, scope.clone()));
+            }
+            return Ok(());
         }
         let prog = if self.detailed_provenance {
             let source_id = self.register_source(&lf.key);
@@ -863,8 +979,10 @@ impl Interp<'_> {
         .map_err(|e| EvalError::new(format!("in use '{path}': {}", e.message)))?;
 
         let file_scope: ScopeRef = Rc::new(RefCell::new(Scope::default()));
-        let base = self.scopes[0].clone();
-        let saved = std::mem::replace(&mut self.scopes, vec![base, file_scope.clone()]);
+        // Isolated also from the main file, whose scope is the outermost one:
+        // its variables and definitions are not the used file's to see.
+        let isolated = vec![constants(), file_scope.clone()];
+        let saved = std::mem::replace(&mut self.scopes, isolated);
         let prev_dir = std::mem::replace(&mut self.cur_dir, lf.dir.clone());
         self.specials.push(FastMap::default());
         // A `use`d file's statement spans index into that file, not the main
@@ -882,14 +1000,32 @@ impl Interp<'_> {
         result?;
 
         // Import only the definitions.
+        let (ours, waiting) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|(key, _)| *key == lf.key);
+        self.waiting = waiting;
+        let ours: Vec<(String, ScopeRef)> = ours;
         let fs = file_scope.borrow();
-        let target = self.scopes.last().unwrap();
-        let mut t = target.borrow_mut();
-        for (k, v) in fs.funcs.iter() {
-            t.funcs.insert(k.clone(), v.clone());
-        }
-        for (k, v) in fs.modules.iter() {
-            t.modules.insert(k.clone(), v.clone());
+        // A file that uses itself has them already.
+        let others = ours
+            .iter()
+            .map(|(_, scope)| scope)
+            .filter(|scope| !Rc::ptr_eq(scope, &file_scope));
+        for (target, replace) in others
+            .map(|scope| (scope, false))
+            .chain(self.scopes.last().map(|s| (s, true)))
+        {
+            let mut t = target.borrow_mut();
+            for (k, v) in fs.funcs.iter() {
+                if replace || !t.funcs.contains_key(k) {
+                    t.funcs.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in fs.modules.iter() {
+                if replace || !t.modules.contains_key(k) {
+                    t.modules.insert(k.clone(), v.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -903,12 +1039,8 @@ impl Interp<'_> {
                 r
             }
             Stmt::If { cond, then, els } => {
-                let c = self.eval_expr(cond)?;
-                let branch = if c.truthy() { then } else { els };
-                self.push_scope();
-                let r = self.eval_stmts(branch);
-                self.pop_scope();
-                r
+                let holds = self.eval_expr(cond)?.truthy();
+                self.eval_branch(holds, then, els)
             }
             Stmt::For { bindings, body } => self.eval_for(bindings, body),
             Stmt::Let { bindings, body } => {
@@ -929,6 +1061,18 @@ impl Interp<'_> {
             } => self.eval_module_call(*modifier, name, args, children),
             _ => Ok(Vec::new()),
         }
+    }
+
+    fn eval_branch(
+        &mut self,
+        holds: bool,
+        then: &[Spanned<Stmt>],
+        els: &[Spanned<Stmt>],
+    ) -> EResult<Vec<Node>> {
+        self.push_scope();
+        let r = self.eval_stmts(if holds { then } else { els });
+        self.pop_scope();
+        r
     }
 
     fn eval_for(
@@ -989,7 +1133,10 @@ impl Interp<'_> {
         operands: &mut Vec<Node>,
     ) -> EResult<()> {
         let Some((arg, rest)) = args.split_first() else {
-            operands.push(Node::group(self.eval_children(children)?));
+            let made = self.eval_operands(children)?;
+            if !made.is_empty() {
+                operands.push(Node::group(made));
+            }
             return Ok(());
         };
 
@@ -1015,10 +1162,12 @@ impl Interp<'_> {
         children: &[Spanned<Stmt>],
     ) -> EResult<Vec<Node>> {
         if modifier == Some(Modifier::Disable) {
+            self.takes_place = false;
             return Ok(Vec::new());
         }
 
-        let (node, user_definition) = self.dispatch_module(name, args, children)?;
+        let (node, user_definition, takes_place) = self.dispatch_module(name, args, children)?;
+        self.takes_place = takes_place && modifier != Some(Modifier::Background);
 
         // `#` highlight / `%` background wrap the produced node so the preview can
         // render them specially — `#` translucent red (kept in exports), `%`
@@ -1104,13 +1253,23 @@ impl Interp<'_> {
         }
     }
 
+    /// The node a module makes, the definition behind it unless it is built in,
+    /// and whether it is an operand even when it makes nothing.
     fn dispatch_module(
         &mut self,
         name: &str,
         args: &[Arg],
         children: &[Spanned<Stmt>],
-    ) -> EResult<(Node, Option<Rc<ModClosure>>)> {
-        let builtin = |result: EResult<Node>| result.map(|node| (node, None));
+    ) -> EResult<(Node, Option<Rc<ModClosure>>, bool)> {
+        // A module the program defines replaces the built-in one of the same
+        // name wherever that definition is in scope. Libraries rely on it: they
+        // extend `cube()` and reach the original from a `use`d file, which does
+        // not see the replacement.
+        if let Some(def) = self.lookup_module(name) {
+            let node = self.instantiate_module(name, &def, args, children)?;
+            return Ok((node, self.detailed_provenance.then_some(def), true));
+        }
+        let builtin = |result: EResult<Node>| result.map(|node| (node, None, true));
         match name {
             "cube" => builtin(self.b_cube(args)),
             "sphere" => builtin(self.b_sphere(args)),
@@ -1132,6 +1291,7 @@ impl Interp<'_> {
                         child: Box::new(Node::group(self.eval_children(children)?)),
                     },
                     None,
+                    true,
                 ))
             }
             "translate" => builtin(self.transform(args, children, TransformKind::Translate)),
@@ -1145,25 +1305,24 @@ impl Interp<'_> {
             "color" => builtin(self.b_color(args, children)),
             "render" => builtin(Ok(Node::group(self.eval_children(children)?))),
             "union" => builtin(Ok(Node::Union(self.eval_children(children)?))),
-            "difference" => builtin(Ok(Node::Difference(self.eval_children(children)?))),
-            "intersection" => builtin(Ok(Node::Intersection(self.eval_children(children)?))),
+            "difference" => builtin(self.b_boolean(children, difference)),
+            "intersection" => builtin(self.b_boolean(children, Node::Intersection)),
             "intersection_for" => builtin(self.b_intersection_for(args, children)),
             "hull" => builtin(Ok(Node::Hull(self.eval_children(children)?))),
-            "minkowski" => builtin(Ok(Node::Minkowski(self.eval_children(children)?))),
+            "minkowski" => {
+                let mut operands = self.eval_operands(children)?;
+                operands.retain(|operand| !matches!(operand, Node::Empty));
+                Ok((Node::Minkowski(operands), None, true))
+            }
             "import" => builtin(self.b_import(args)),
             "surface" => builtin(self.b_surface(args)),
             "group" => builtin(Ok(Node::group(self.eval_children(children)?))),
-            "echo" => builtin(self.b_echo(args, children)),
-            "assert" => builtin(self.b_assert(args, children)),
-            "children" => builtin(self.b_children(args)),
+            "echo" => Ok((self.b_echo(args, children)?, None, false)),
+            "assert" => Ok((self.b_assert(args, children)?, None, false)),
+            "children" => self.b_children(args).map(|(node, any)| (node, None, any)),
             _ => {
-                if let Some(def) = self.lookup_module(name) {
-                    let node = self.instantiate_module(name, &def, args, children)?;
-                    Ok((node, self.detailed_provenance.then_some(def)))
-                } else {
-                    self.warn(format!("Ignoring unknown module '{name}'"));
-                    Ok((Node::Empty, None))
-                }
+                self.warn(format!("Ignoring unknown module '{name}'"));
+                Ok((Node::Empty, None, false))
             }
         }
     }
@@ -1236,14 +1395,16 @@ impl Interp<'_> {
     }
 
     /// `children()` / `children(i)` / `children([indices|range])`. Children are
-    /// evaluated in the caller's lexical scope (where they were written).
-    fn b_children(&mut self, args: &[Arg]) -> EResult<Node> {
+    /// evaluated in the caller's lexical scope (where they were written). Also
+    /// says whether the call is an operand even when it makes nothing: one child
+    /// is what it is by itself, and any other selection always is.
+    fn b_children(&mut self, args: &[Arg]) -> EResult<(Node, bool)> {
         // Pop our own frame while evaluating the children: a `children()` call
         // *inside* those children must resolve to the grandparent's children
         // (one level up), matching OpenSCAD — and preventing infinite recursion
         // when a module forwards `children()` through another module's children.
         let Some(frame) = self.children_stack.pop() else {
-            return Ok(Node::Empty);
+            return Ok((Node::Empty, false));
         };
         let (kids, caller_scopes, caller_main) = frame.clone();
         let result = self.eval_children_frame(&kids, caller_scopes, caller_main, args);
@@ -1257,26 +1418,34 @@ impl Interp<'_> {
         caller_scopes: Vec<ScopeRef>,
         caller_main: bool,
         args: &[Arg],
-    ) -> EResult<Node> {
+    ) -> EResult<(Node, bool)> {
         let kids = kids.to_vec();
         // The index selector is evaluated in the module's scope.
+        let place = |n: f64| (n >= 0.0).then_some(n as usize);
+        let mut single = false;
         let idxs: Option<Vec<usize>> = if args.is_empty() {
             None
         } else {
             let sel = self.first_positional(args)?;
             Some(match sel {
-                Value::Number(n) => vec![n as usize],
+                Value::Number(n) => {
+                    single = true;
+                    place(n).into_iter().collect()
+                }
                 Value::Vector(ref v) => v
                     .iter()
                     .filter_map(Value::as_number)
-                    .map(|n| n as usize)
+                    .filter_map(place)
                     .collect(),
                 Value::Range { .. } => iter_values(&sel)?
                     .iter()
                     .filter_map(Value::as_number)
-                    .map(|n| n as usize)
+                    .filter_map(place)
                     .collect(),
-                _ => Vec::new(),
+                _ => {
+                    single = true;
+                    Vec::new()
+                }
             })
         };
         // Evaluate the child geometry in the caller's lexical environment, with
@@ -1284,9 +1453,9 @@ impl Interp<'_> {
         let saved = std::mem::replace(&mut self.scopes, caller_scopes);
         let prev_main = std::mem::replace(&mut self.in_main, caller_main);
         self.push_scope();
-        let result = (|| -> EResult<Node> {
+        let result = (|| {
             match idxs {
-                None => Ok(Node::group(self.eval_stmts(&kids)?)),
+                None => Ok((Node::group(self.eval_stmts(&kids)?), true)),
                 Some(idxs) => {
                     // Indexed `children(i)` skips the whole-block evaluation, so
                     // first hoist the block's scoped locals (assignments and
@@ -1297,12 +1466,15 @@ impl Interp<'_> {
                     let mut slots = Vec::new();
                     collect_child_slots(&kids, &mut slots);
                     let mut out = Vec::new();
+                    let mut takes_place = !single;
                     for i in idxs {
                         if let Some(stmt) = slots.get(i) {
-                            out.extend(self.eval_geom(&stmt.node)?);
+                            let (nodes, alone) = self.eval_place(&stmt.node)?;
+                            takes_place |= alone;
+                            out.extend(nodes);
                         }
                     }
-                    Ok(Node::group(out))
+                    Ok((Node::group(out), takes_place))
                 }
             }
         })();
@@ -3177,15 +3349,14 @@ fn search(args: &[Value]) -> Value {
         }
     };
     let match_indices = |needle: &Value| -> Vec<usize> {
-        // OpenSCAD: with no explicit `index_col_num`, a *list* needle is matched
-        // against the whole row (finding a vector in a list of vectors), while a
-        // scalar needle matches against column 0. An explicit index always
-        // matches against that column.
-        let whole_row = !index_given && matches!(needle, Value::Vector(_));
+        // OpenSCAD: with no explicit `index_col_num`, a *list* needle matches the whole
+        // row (finding a vector in a list of vectors) or column 0 (finding the row of a
+        // table that a vector names). A scalar needle, or an explicit index, always
+        // matches against the column.
+        let or_row = !index_given && matches!(needle, Value::Vector(_));
         let mut out = Vec::new();
         for (i, e) in entries.iter().enumerate() {
-            let target = if whole_row { e.clone() } else { compare_val(e) };
-            if value::value_eq(&target, needle) {
+            if value::value_eq(&compare_val(e), needle) || or_row && value::value_eq(e, needle) {
                 out.push(i);
                 if num_returns != 0 && out.len() >= num_returns {
                     break;
@@ -4458,6 +4629,122 @@ mod tests {
         let prog = openrscad_syntax::parse("include <lib.scad>\necho(sqr(4), K);").unwrap();
         let out = eval_program_with(&prog, &resolver, ".").unwrap();
         assert_eq!(out.echoes, vec!["ECHO: \"libran\"", "ECHO: 16, 7"]);
+    }
+
+    #[test]
+    fn files_that_use_each_other() {
+        let files = [
+            (
+                "a.scad",
+                "use <b.scad>\nuse <a.scad>\nfunction one()=1; function three()=two()+1;",
+            ),
+            ("b.scad", "use <a.scad>\nfunction two()=one()+1;"),
+        ];
+        let resolver = MapResolver(files.map(|(k, v)| (k.into(), v.into())).into());
+        let prog = openrscad_syntax::parse("use <a.scad>\necho(three());").unwrap();
+        let out = eval_program_with(&prog, &resolver, ".").unwrap();
+        assert_eq!(out.echoes, vec!["ECHO: 3"]);
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn own_module_replaces_the_builtin_of_that_name() {
+        let files = [(
+            "original.scad",
+            "size = 9;\nmodule original(s) { echo(size, outer); cube(s); }",
+        )];
+        let resolver = MapResolver(files.map(|(k, v)| (k.into(), v.into())).into());
+        let source = "use <original.scad>\nsize = 1; outer = 2;\n\
+            module cube(size, shift=0) { echo(\"mine\"); translate([shift, 0, 0]) original(size); children(); }\n\
+            cube(3, shift=5) sphere(1);";
+        let prog = openrscad_syntax::parse(source).unwrap();
+        let out = eval_program_with(&prog, &resolver, ".").unwrap();
+        // The original is reached through a file that sees neither the
+        // replacement nor the main file's variables.
+        assert_eq!(out.echoes, vec!["ECHO: \"mine\"", "ECHO: 9, undef"]);
+        let tree = format!("{:?}", out.node);
+        assert!(tree.contains("Cube") && tree.contains("Sphere"), "{tree}");
+    }
+
+    #[test]
+    fn children_count_belongs_to_the_module_it_is_written_in() {
+        let source = "module inner() { children(0); }\n\
+            module outer() { inner() { echo($children); union(); } }\n\
+            outer() { cube(1); cube(2); cube(3); }";
+        let out = eval_program(&openrscad_syntax::parse(source).unwrap()).unwrap();
+        assert_eq!(out.echoes, vec!["ECHO: 3"]);
+    }
+
+    #[test]
+    fn operands_keep_their_places() {
+        let evaluate =
+            |source: &str| eval_program(&openrscad_syntax::parse(source).unwrap()).unwrap();
+        let made = |source: &str| match strip_provenance(evaluate(source).node) {
+            Node::Difference(operands)
+            | Node::Intersection(operands)
+            | Node::Minkowski(operands) => operands
+                .iter()
+                .map(|operand| match strip_provenance(operand.clone()) {
+                    Node::Empty => 0,
+                    Node::Group(children) => children.len(),
+                    _ => 1,
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let two = "{ cube(1); sphere(1); }";
+        for (operands, expected) in [
+            (format!("for (i = [0:1]) cube(i + 1); {two}"), vec![2, 1, 1]),
+            (format!("if (true) {two} else cube(3);"), vec![2]),
+            (format!("let (a = 1) {two} cube(1);"), vec![2, 1]),
+            ("for (i = []) cube(1); cube(1);".into(), vec![0, 1]),
+            ("nothing(); cube(1);".into(), vec![0, 1]),
+            (
+                "if (false) cube(1); echo(1); *cube(1); cube(1);".into(),
+                vec![1],
+            ),
+        ] {
+            let source = format!("module nothing() {{}} intersection() {{ {operands} }}");
+            assert_eq!(made(&source), expected, "{source}");
+        }
+        // One child is the operand it is by itself. Any other selection is always one.
+        for (selection, child, expected) in [
+            ("0", "*sphere(1);", vec![1]),
+            ("0", "if (false) sphere(1);", vec![1]),
+            ("0", "nothing();", vec![0, 1]),
+            ("0", "for (i = []) sphere(1);", vec![0, 1]),
+            ("5", "sphere(1);", vec![1]),
+            ("-1", "sphere(1);", vec![1]),
+            ("undef", "sphere(1);", vec![1]),
+            ("[0]", "*sphere(1);", vec![0, 1]),
+            ("[]", "sphere(1);", vec![0, 1]),
+            ("", "*sphere(1);", vec![0, 1]),
+        ] {
+            let source = format!(
+                "module nothing() {{}} module cut() {{ intersection() {{ \
+                 children({selection}); cube(1); }} }} cut() {{ {child} }}"
+            );
+            assert_eq!(made(&source), expected, "{source}");
+        }
+        // A `%` child is no operand, but what holds one is.
+        assert_eq!(
+            made("intersection() { if (true) %sphere(1); cube(1); }"),
+            vec![1, 1]
+        );
+        let holes = "difference() { cube(9); for (i = [0:2]) cube(i + 1); }";
+        assert_eq!(made(holes), vec![1, 1, 1, 1]);
+        assert_eq!(
+            made("minkowski() { for (i = []) cube(1); cube(1); }"),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn comprehension_loop_without_a_start() {
+        let prog =
+            openrscad_syntax::parse("function f(n)=[for(;n>0;n=n-1) n]; echo(f(3));").unwrap();
+        let out = eval_program(&prog).unwrap();
+        assert_eq!(out.echoes, vec!["ECHO: [3, 2, 1]"]);
     }
 
     fn collect_provenance_frames<'a>(

@@ -2456,7 +2456,27 @@ mod tests {
         let patches: BTreeSet<_> = structured.exact.source_face_ids.iter().copied().collect();
 
         assert!(!patches.contains(&UNCLASSIFIED_PATCH_ID));
-        assert_eq!(patches.len(), 10);
+        // Which triangles close the flat top and bottom is the hull's choice, and
+        // it decides how many pieces they fall into, so count by direction.
+        let mut flat = BTreeSet::new();
+        let mut upright = BTreeSet::new();
+        for (t, id) in structured
+            .exact
+            .mesh
+            .tris
+            .iter()
+            .zip(&structured.exact.source_face_ids)
+        {
+            let z = t.map(|i| structured.exact.mesh.verts[i as usize][2]);
+            if z[0] == z[1] && z[1] == z[2] {
+                flat.insert(*id);
+            } else {
+                upright.insert(*id);
+            }
+        }
+        assert!(flat.is_disjoint(&upright));
+        // Two rounds and the two sides between them.
+        assert_eq!(upright.len(), 4);
     }
 
     /// Patch identity has to survive whichever Manifold implementation the build

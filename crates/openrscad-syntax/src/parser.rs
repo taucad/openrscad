@@ -665,7 +665,11 @@ impl<'a> Parser<'a> {
             Some(Token::For) => {
                 self.advance();
                 self.expect(&Token::LParen)?;
-                let init = self.parse_bindings()?;
+                let init = if self.peek() == Some(&Token::Semi) {
+                    Vec::new() // for (; cond; update)
+                } else {
+                    self.parse_bindings()?
+                };
                 if self.eat(&Token::Semi) {
                     // C-style: for (init; cond; update) body
                     let cond = self.parse_expr()?;

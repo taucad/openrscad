@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "openrscad-desktop"
-version = "0.11.0-beta.6"
+version = "0.11.0-beta.7"
 dependencies = [
  "notify",
  "openrscad-eval",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "openrscad-eval"
-version = "0.11.0-beta.6"
+version = "0.11.0-beta.7"
 dependencies = [
  "fontdb",
  "libm",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "openrscad-geom"
-version = "0.11.0-beta.6"
+version = "0.11.0-beta.7"
 dependencies = [
  "earcutr",
  "geo",
@@ -2851,11 +2851,11 @@ dependencies = [
 
 [[package]]
 name = "openrscad-ir"
-version = "0.11.0-beta.6"
+version = "0.11.0-beta.7"
 
 [[package]]
 name = "openrscad-syntax"
-version = "0.11.0-beta.6"
+version = "0.11.0-beta.7"
 dependencies = [
  "logos",
  "serde_json",

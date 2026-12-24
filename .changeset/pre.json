@@ -11,6 +11,7 @@
     "fix-wasm-facade-abi",
     "glb-solid-meshes",
     "hull-feature-edge-classification",
+    "large-faces-fill-fast",
     "native-node-addon",
     "native-structured-3d-export",
     "pin-npm-publish",
